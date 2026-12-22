@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP = "V380 CCTV Wall"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 BASE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "V380CCTV"
 CONFIG = BASE / "settings.json"
 BG, PANEL, TILE, BORDER = "#101419", "#1a2028", "#090d11", "#323d49"
@@ -256,7 +256,8 @@ class CameraRunner:
     def __init__(self, owner, cam, i, parent):
         self.owner=owner; self.cam=cam; self.index=i; self.proc=None; self.p=None; self.media=None
         self.rtsp=0; self.http=0; self.since=0; self.next_attempt=time.monotonic()+i*1.2; self.failures=0
-        self.cleanup=None; self.vlc=owner.vlc
+        self.cleanup=None; self.player_cleanup=None; self.vlc=owner.vlc
+        self.decoder_started=0;self.stream_ready_at=0;self.next_playback=0;self.playback_failures=0
         self.last_decoded=None; self.last_frame=0; self.live_since=None; self.state="Not configured"
         self.logs=deque(maxlen=100);self.log_lock=threading.Lock()
         self.control_queue=queue.Queue(maxsize=3);self.control_worker=None;self.control_closed=False
@@ -279,7 +280,12 @@ class CameraRunner:
             with self.log_lock:self.logs.append(time.strftime("%H:%M:%S")+"  "+clean)
     def read_output(self,proc):
         try:
-            for line in proc.stdout:self.log(line)
+            for line in proc.stdout:
+                # The RTSP listener starts before camera authentication and before
+                # the first video data. Do not confuse a listening port with a live stream.
+                if proc is self.proc and "[RECV]" in line and "mode=" in line:
+                    self.stream_ready_at=time.monotonic()
+                self.log(line)
         except (OSError,ValueError):pass
         finally:
             if proc.stdout:proc.stdout.close()
@@ -309,10 +315,36 @@ class CameraRunner:
                 if vlc and (p or m):vlc.close_player(p,m)
         self.cleanup=threading.Thread(target=cleanup,daemon=True);self.cleanup.start()
     def stopping(self):
-        return self.cleanup is not None and self.cleanup.is_alive()
+        return any(t is not None and t.is_alive() for t in
+                   (self.cleanup,getattr(self,"player_cleanup",None)))
+    def playback_ready(self, now):
+        if self.stream_ready_at:
+            # Let the decoder receive a keyframe and publish valid RTSP metadata.
+            return now>=self.stream_ready_at+2
+        # Older builds may not emit the marker; do not wait indefinitely.
+        return now-self.decoder_started>=15
+    def control_ready(self):
+        return self.state=="Live" or bool(getattr(self,"stream_ready_at",0))
+    def retry_player(self, reason, now):
+        self.log(reason)
+        self.playback_failures+=1;self.live_since=None
+        if self.playback_failures>=4:
+            self.retry("Repeated playback failures; reconnecting decoder");return
+        # A video client can fail while the camera session is still connected.
+        # Keep the decoder, ports, authentication and API alive between attempts.
+        p,m,vlc=self.p,self.media,self.vlc
+        self.p=self.media=None
+        if p or m:
+            self.player_cleanup=threading.Thread(target=vlc.close_player,args=(p,m),daemon=True)
+            self.player_cleanup.start()
+        self.last_decoded=None;self.last_frame=now
+        delay=min(8,2**self.playback_failures)
+        self.next_playback=now+delay
+        self.status(f"Video retry {delay}s (decoder kept)")
     def retry(self, reason):
         self.log(reason)
         self.stop(); self.failures=min(self.failures+1,6);self.live_since=None
+        self.stream_ready_at=0;self.playback_failures=0
         delay=min(30,2**self.failures)
         self.next_attempt=time.monotonic()+delay
         self.status(reason+f" / retry {delay}s")
@@ -324,6 +356,7 @@ class CameraRunner:
             if now<self.next_attempt:return
             try:
                 self.rtsp,self.http=available_ports(2)
+                self.decoder_started=now;self.stream_ready_at=0;self.next_playback=now;self.playback_failures=0
                 self.proc=subprocess.Popen(command(self.owner.data["decoder"],self.cam,self.rtsp,self.http),
                     cwd=str(Path(self.owner.data["decoder"]).parent),stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",
@@ -338,6 +371,9 @@ class CameraRunner:
             code=self.proc.returncode
             self.retry(f"Disconnected (decoder {code})" if code==0 else f"Decoder exited ({code})"); return
         if not self.p:
+            if now<self.next_playback:return
+            if not self.playback_ready(now):
+                self.status("Waiting for camera stream");return
             if listening(self.rtsp):
                 try:
                     self.placeholder.place_forget()
@@ -345,8 +381,8 @@ class CameraRunner:
                     self.since=now; self.last_frame=now
                     self.status("Buffering"); self.owner.sync_audio()
                 except Exception as exc:
-                    self.log(type(exc).__name__+": "+str(exc));self.retry("Playback error")
-            elif now-self.since>25:self.retry("Camera offline")
+                    self.log(type(exc).__name__+": "+str(exc));self.retry_player("Playback error",now)
+            elif now-self.decoder_started>30:self.retry("Camera offline")
             return
         state=self.owner.vlc.lib.libvlc_media_player_get_state(self.p)
         if state==3:
@@ -362,12 +398,12 @@ class CameraRunner:
                 self.last_frame=now
                 if self.live_since is None:self.live_since=now
             if now-self.last_frame>30:
-                self.retry("Stream stalled");return
+                self.retry_player("Stream stalled",now);return
             self.status("Live" if self.last_decoded or not have_stats else "Buffering")
             if self.live_since is not None and now-self.live_since>=30 and now-self.last_frame<10:
-                self.failures=0
+                self.failures=0;self.playback_failures=0
         elif state in (5,6,7) or now-self.since>30:
-            self.retry("Stream unavailable")
+            self.retry_player(f"VLC playback unavailable (state {state})",now)
         else:
             self.live_since=None;self.status("Buffering")
     def enqueue_control(self, action, generation, seq):
@@ -399,7 +435,7 @@ class CameraRunner:
             if (self.control_closed or self.owner.closing or self.owner.applying or
                 self.owner.generation!=gen or proc is None or
                 proc is not self.proc or port!=self.http or proc.poll() is not None or
-                (self.state!="Live" and action!=SIREN_OFF)):
+                (not self.control_ready() and action!=SIREN_OFF)):
                 result=f"{label}: connection changed; retry"
             else:
                 try:
@@ -684,8 +720,8 @@ class App:
         self.control_seq+=1;seq=self.control_seq
         if not r.proc or r.proc.poll() is not None:
             self.feedback.configure(text=f"Camera {r.index+1} is not connected.",fg=WARN);return
-        if r.state!="Live" and action!=SIREN_OFF:
-            self.feedback.configure(text=f"Camera {r.index+1}: wait for live video",fg=WARN);return
+        if not r.control_ready() and action!=SIREN_OFF:
+            self.feedback.configure(text=f"Camera {r.index+1}: wait for camera stream",fg=WARN);return
         self.feedback.configure(text=f"Camera {r.index+1}: sending {label}…",fg=FG)
         if not r.enqueue_control(action,self.generation,seq):
             self.feedback.configure(text="Control queue busy; try again",fg=WARN)
