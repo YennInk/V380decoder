@@ -1,0 +1,31 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+set "PYEXE="
+for /f "delims=" %%I in ('py -3 -c "import sys; print(sys.executable)" 2^>nul') do set "PYEXE=%%I"
+if not defined PYEXE for /f "delims=" %%I in ('python -c "import sys; print(sys.executable)" 2^>nul') do set "PYEXE=%%I"
+if not defined PYEXE goto :noPython
+"%PYEXE%" -c "import sys, tkinter, struct; assert sys.version_info >= (3,10) and struct.calcsize('P') == 8" >nul 2>&1
+if errorlevel 1 goto :noPython
+set "INSTALL=%LOCALAPPDATA%\V380CCTV\app"
+if not exist "%INSTALL%" mkdir "%INSTALL%"
+copy /Y "%~dp0cctv.py" "%INSTALL%\cctv.py" >nul
+if errorlevel 1 (
+    echo Could not copy the dashboard.
+    pause
+    exit /b 1
+)
+for %%I in ("%PYEXE%") do set "PYW=%%~dpIpythonw.exe"
+if exist "%PYW%" (
+    start "" "%PYW%" "%INSTALL%\cctv.py"
+) else (
+    start "" "%PYEXE%" "%INSTALL%\cctv.py"
+)
+exit /b 0
+
+:noPython
+echo Python 3.10 or newer, 64-bit, with Tcl/Tk is required.
+echo Install from https://www.python.org/downloads/windows/ and try again.
+echo Make sure to install Tcl/Tk and the Python launcher.
+pause
+exit /b 1
