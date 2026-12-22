@@ -8,19 +8,28 @@ An independent fullscreen Windows CCTV viewer for existing V380 cameras that wor
 - [64-bit Python 3.10+](https://www.python.org/downloads/windows/) with Tcl/Tk and the Python launcher. No pip packages required.
 - [VLC 3.x, 64-bit](https://www.videolan.org/vlc/) installed (the desktop app supplies libVLC).
 - Extracted [V380Decoder Windows x64 release](https://github.com/PyanSofyan/V380Decoder/releases/latest) supporting the `--enable-api`, `--secure`, `--rtsp-port` and `--http-port` flags. The decoder executable is **not** bundled.
-- Cameras with working V380 native LAN streams on TCP port 8800. Every camera needs its own device ID, local IPv4 address, device username and device password. Credentials for the online app are not the same.
+- V380 cameras with supported native LAN streaming on TCP port 8800 or compatible V380 cloud relay streaming. Every camera needs its own Device ID, device username and device password. Only LAN cameras need their local IPv4 address. Credentials for the online app are not the same.
 
 ## Installation and updates (no administrator access needed)
 
 1. Close any existing manually launched decoder and VLC stream.
 2. Download this repository as a ZIP and extract it.
-3. Double-click **Install.cmd**. It closes any installed v1.0.x or newer dashboard, copies the new files, then opens the new version. No reboot or camera setup is needed when upgrading. Check the version in the header (v1.2.1).
+3. Double-click **Install.cmd**. It closes any installed v1.0.x or newer dashboard, copies the new files, then opens the new version. No reboot or camera setup is needed when upgrading. Check the version in the header (v1.3.0).
 4. In Camera settings, browse to the already-extracted V380Decoder.exe. Leave VLC folder empty if VLC is installed in its usual location.
-5. Enter the individual device credentials and local IP of each of the four cameras. Leave any unused slot's Device ID and IP empty. Click **Save and apply**.
+5. For each camera select **LAN** (same local network) or **Cloud** (remote via internet). Enter its device ID, username and password. LAN also requires a local IP. Leave an unused slot's Device ID, password and LAN IP empty. Click **Save and apply**.
 6. Keep **Start automatically at Windows sign-in** checked. Future sign-ins automatically start the wall and configured decoders. It does not set up auto-login or bypass the Windows lock screen.
 7. To disable startup, uncheck that option in Settings or run Remove-Startup.cmd.
 
-Assign DHCP reservations in your router for the cameras if possible, so they retain their local IP addresses.
+Assign DHCP reservations in your router for LAN cameras if possible, so they retain their local IP addresses.
+
+## Local and remote cameras
+
+Starting with v1.3.0, connection mode is configured per camera. Existing saved cameras automatically remain in LAN mode, and your saved credentials are preserved.
+
+- **LAN:** the PC must be able to reach the camera's private IPv4 address. Usually this means the same router or local network, whether wired or wireless.
+- **Cloud:** select Cloud in Camera settings. Enter the Device ID, device username and device password; the IP field is disabled. The decoder uses its documented `--source cloud` mode to discover the V380 relay. Both the camera and PC need internet access, even if they are in different buildings. No incoming port forwarding is needed. A previously entered LAN IP stays saved for switching back, but is never included in the cloud command.
+
+You can mix both modes in the same grid. Cloud tiles are marked "Cloud" and get longer connection timeouts. Cloud depends on V380's relay availability, camera firmware and network conditions; latency and data use may be higher than LAN. A camera working in the official V380 app does not guarantee that the independent decoder can stream it remotely. Cloud is opt-in per camera; the dashboard never automatically switches a failing LAN camera to the cloud. Only add cameras you own or have permission to monitor.
 
 ## Everyday use
 
@@ -46,7 +55,7 @@ For controls, the button flashes and the sidebar reports whether the decoder acc
 
 If the diagnostics show successful authentication and a stream login, followed by "VLC playback unavailable", the issue is playback rather than credentials. Version 1.2.1 waits for the stream and retries the video client before restarting the decoder. If a freshly compiled upstream decoder still fails to play, select the previously working v1.0.3 executable in Settings; the new upstream main branch includes streaming changes in addition to siren support.
 
-Check that the camera's IP and ID are unique and current. Try viewing this camera alone; temporarily close other apps viewing that same camera. If the native decoder also exits when run manually with identical credentials, the issue may be in the camera/network or decoder rather than this viewer.
+Check that each Device ID is correct and unique. For LAN, also check the camera's local IP. For Cloud, confirm the remote camera is online and reachable in the V380 mobile app. Failure to find or connect to the relay may indicate an upstream cloud compatibility or service issue, and not necessarily incorrect credentials. Try viewing this camera alone; temporarily close other apps viewing that same camera. If the native decoder also exits when run manually with identical credentials, the issue may be in the camera/network or decoder rather than this viewer.
 
 ## Spotlight and siren compatibility
 
@@ -68,10 +77,10 @@ Select the new executable in Camera settings, without deleting the working one. 
 
 Camera passwords are encrypted in %LOCALAPPDATA%\V380CCTV\settings.json using Windows DPAPI with the current user's key. Never commit that file, decoder logs, device IDs, camera IPs, footage, or private screenshots to GitHub. The decoder accepts credentials on its command line; local users with the necessary process-inspection permissions may still see them. Its console window is hidden. Recent decoder messages are retained in memory with credentials, connection URLs and login tickets filtered; review diagnostics before sharing. No raw decoder log is written to disk.
 
-The dashboard connects to the decoder using loopback and enables decoder authentication. The decoder itself may listen on network interfaces, depending on its version. Do not forward its ports on your router; do not allow unsolicited inbound access in Windows Firewall. Only use the software with cameras you own or are authorized to access.
+For Cloud cameras, the decoder contacts V380-operated relay infrastructure; camera stream and connection information may pass through that service. The dashboard connects to the decoder using loopback and enables decoder authentication. The decoder itself may listen on network interfaces, depending on its version. Do not forward its ports on your router; do not allow unsolicited inbound access in Windows Firewall. Only use the software with cameras you own or are authorized to access.
 
 ## Implementation and validation
 
 Python/Tkinter supplies the UI and local settings. VLC 3.x is loaded directly via ctypes for embedded rendering, so no pip dependencies are necessary. V380 Decoder handles the proprietary camera protocol and provides RTSP/PTZ/light functionality. See its documentation for camera compatibility.
 
-Run portable unit tests from the source folder with `python -m unittest -v test_cctv.py`. These cover configuration, decoder CLI construction, unique ports, authenticated control calls, API error responses, siren request ordering, session targeting, selected-camera volume, background teardown, independent selection/fullscreen behavior and layout calculations. Actual video playback, Windows startup, hotkey registration, and camera PTZ/light behavior require testing on the target Windows PC and camera firmware. This release does not include recording, talk-back, or remote access.
+Run portable unit tests from the source folder with `python -m unittest -v test_cctv.py`. These cover configuration migration, mixed LAN/cloud validation and duplicate checks, LAN/cloud decoder CLI construction, connection timeouts, unique ports, authenticated control calls, API error responses, siren request ordering, session targeting, selected-camera volume, background teardown, independent selection/fullscreen behavior and layout calculations. Actual video playback, Windows startup, hotkey registration, and camera PTZ/light behavior require testing on the target Windows PC and camera firmware. This release does not include recording, talk-back, or remote access to the dashboard itself. Cloud mode is incoming remote-camera viewing only.
