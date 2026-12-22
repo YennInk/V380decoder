@@ -26,6 +26,14 @@ class Tests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--http-port")+1],"18080")
         self.assertEqual(cmd[cmd.index("--password")+1],self.cam["password"])
         self.assertEqual(cctv.stream_uri(self.cam,18554),"rtsp://test:p%40ss%3A%2F%20word%21@127.0.0.1:18554/live")
+    def test_diagnostics_redaction(self):
+        secret=self.cam["password"]
+        self.assertNotIn(secret,cctv.sanitize_decoder_line("error password="+secret,self.cam))
+        self.assertEqual(cctv.sanitize_decoder_line("rtsp://example:credential@host/live",self.cam),
+                         "[Connection information omitted]")
+        self.assertNotIn("12345",cctv.sanitize_decoder_line("[AUTH] success ticket=12345",self.cam))
+        self.assertNotIn(self.cam["ip"],cctv.sanitize_decoder_line("Socket error "+self.cam["ip"],self.cam))
+        self.assertIn("Connection reset",cctv.sanitize_decoder_line("Connection reset by peer",self.cam))
     def test_ports(self):
         ports=cctv.available_ports(8)
         self.assertEqual(len(set(ports)),8)
