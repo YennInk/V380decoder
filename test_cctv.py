@@ -176,4 +176,37 @@ class Tests(unittest.TestCase):
         with patch.object(cctv,"api_post") as post:r._run_controls()
         post.assert_not_called()
         self.assertIn("connection changed",r.owner.events.get_nowait()[1][3])
+    def test_playback_waits_for_decoder_stream(self):
+        r=cctv.CameraRunner.__new__(cctv.CameraRunner)
+        r.decoder_started=100;r.stream_ready_at=0
+        self.assertFalse(r.playback_ready(109))
+        self.assertTrue(r.playback_ready(115))  # compatibility fallback for older logs
+        r.stream_ready_at=107
+        self.assertFalse(r.playback_ready(108))
+        self.assertTrue(r.playback_ready(109))
+    def test_playback_retry_preserves_decoder_session(self):
+        r=cctv.CameraRunner.__new__(cctv.CameraRunner)
+        r.proc=Mock();r.p=123;r.media=456;r.vlc=Mock();r.playback_failures=0
+        r.cleanup=None;r.player_cleanup=None;r.log=Mock();r.status=Mock();r.retry=Mock()
+        old=r.proc
+        r.retry_player("VLC failure",100)
+        r.player_cleanup.join(2)
+        self.assertIs(r.proc,old)
+        self.assertIsNone(r.p)
+        self.assertEqual(r.next_playback,102)
+        r.vlc.close_player.assert_called_once_with(123,456)
+        r.proc.terminate.assert_not_called();r.retry.assert_not_called()
+        self.assertFalse(r.stopping())
+        for n in range(3):r.retry_player("VLC failure",200+n)
+        r.retry.assert_called_once()
+    def test_camera_controls_can_work_while_video_retries(self):
+        r=self.control_runner();r.state="Video retry 2s (decoder kept)";r.stream_ready_at=101
+        with patch.object(cctv,"api_post",return_value=True) as post:
+            try:
+                r.enqueue_control(cctv.SIREN_ON,1,1)
+                result=r.owner.events.get(timeout=2)
+                self.assertTrue(result[1][-1])
+                post.assert_called_once_with(r.http,self.cam,cctv.SIREN_ON)
+            finally:
+                r.close_controls();r.control_worker.join(2)
 if __name__=="__main__":unittest.main()
