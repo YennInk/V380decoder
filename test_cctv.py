@@ -1,4 +1,4 @@
-import base64, json, tempfile, threading, unittest
+import base64, json, queue, tempfile, threading, unittest
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch, Mock
@@ -106,4 +106,74 @@ class Tests(unittest.TestCase):
         self.assertFalse(runner.stopping())
         self.assertEqual(events,["terminate","player"])
         vlc.close_player.assert_called_once_with(1,2)
+    def test_siren_and_light_endpoints(self):
+        received=[]
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append(self.path)
+                self.send_response(200);self.end_headers()
+            def log_message(self,*args):pass
+        server=HTTPServer(("127.0.0.1",0),Handler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            for action in (cctv.SIREN_ON,cctv.SIREN_OFF,"light/on","image/color","image/bw"):
+                self.assertTrue(cctv.api_post(server.server_port,self.cam,action))
+            self.assertEqual(received,["/api/siren/on?seconds=5","/api/siren/off","/api/light/on","/api/image/color","/api/image/bw"])
+            self.assertIn("no siren API",cctv.control_error(cctv.SIREN_ON,404))
+            self.assertIn("stream unavailable",cctv.control_error(cctv.SIREN_OFF,503))
+        finally:server.shutdown();server.server_close();thread.join()
+    def test_volume_routes_only_to_selected_camera(self):
+        app=cctv.App.__new__(cctv.App)
+        app.runners=[Mock() for _ in range(3)]
+        app.selected=1;app.audio=True;app.hidden=False;app.volume=42;app.audio_btn=Mock()
+        app.sync_audio()
+        app.runners[0].set_audio.assert_called_once_with(False,42)
+        app.runners[1].set_audio.assert_called_once_with(True,42)
+        app.runners[2].set_audio.assert_called_once_with(False,42)
+        app.hidden=True;app.sync_audio()
+        app.runners[1].set_audio.assert_called_with(False,42)
+        self.assertEqual(cctv.bounded_volume(200),100)
+        self.assertEqual(cctv.bounded_volume(-10),0)
+    def test_volume_passed_to_vlc(self):
+        r=cctv.CameraRunner.__new__(cctv.CameraRunner)
+        r.p=123;r.vlc=Mock()
+        r.set_audio(True,37)
+        r.vlc.lib.libvlc_audio_set_volume.assert_called_once_with(123,37)
+        r.vlc.lib.libvlc_audio_set_mute.assert_called_once_with(123,0)
+        r.set_audio(False,37)
+        r.vlc.lib.libvlc_audio_set_mute.assert_called_with(123,1)
+    def control_runner(self):
+        r=cctv.CameraRunner.__new__(cctv.CameraRunner)
+        r.cam=self.cam;r.index=0;r.proc=Mock();r.proc.poll.return_value=None
+        r.http=18555;r.state="Live";r.owner=Mock()
+        r.owner.closing=False;r.owner.applying=False;r.owner.generation=1;r.owner.events=queue.Queue()
+        r.control_queue=queue.Queue(maxsize=3);r.control_worker=None;r.control_closed=False;r.log=Mock()
+        return r
+    def test_siren_stop_order_and_priority(self):
+        r=self.control_runner();calls=[];started=threading.Event();release=threading.Event()
+        def post(port,cam,action):
+            calls.append(action)
+            if action==cctv.SIREN_ON:
+                started.set()
+                if not release.wait(2):raise RuntimeError("test timeout")
+            return True
+        with patch.object(cctv,"api_post",side_effect=post):
+            try:
+                self.assertTrue(r.enqueue_control(cctv.SIREN_ON,1,1))
+                self.assertTrue(started.wait(2))
+                self.assertTrue(r.enqueue_control("light/on",1,2))
+                self.assertTrue(r.enqueue_control(cctv.SIREN_OFF,1,3))
+                release.set()
+                r.owner.events.get(timeout=2);r.owner.events.get(timeout=2)
+                self.assertEqual(calls,[cctv.SIREN_ON,cctv.SIREN_OFF])
+            finally:
+                release.set();r.close_controls();r.control_worker.join(2)
+    def test_stale_control_does_not_target_reconnected_decoder(self):
+        r=self.control_runner()
+        oldproc=r.proc;r.proc=Mock()
+        r.control_queue.put(("light/on",1,1,oldproc,r.http))
+        r.control_queue.put(None)
+        with patch.object(cctv,"api_post") as post:r._run_controls()
+        post.assert_not_called()
+        self.assertIn("connection changed",r.owner.events.get_nowait()[1][3])
 if __name__=="__main__":unittest.main()
