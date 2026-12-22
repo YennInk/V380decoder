@@ -14,7 +14,7 @@ An independent fullscreen Windows CCTV viewer for existing V380 cameras that wor
 
 1. Close any existing manually launched decoder and VLC stream.
 2. Download this repository as a ZIP and extract it.
-3. Double-click **Install.cmd**. It closes any installed v1.0.x or newer dashboard, copies the new files, then opens the new version. No reboot or camera setup is needed when upgrading. Check the version in the header (v1.2.0).
+3. Double-click **Install.cmd**. It closes any installed v1.0.x or newer dashboard, copies the new files, then opens the new version. No reboot or camera setup is needed when upgrading. Check the version in the header (v1.2.1).
 4. In Camera settings, browse to the already-extracted V380Decoder.exe. Leave VLC folder empty if VLC is installed in its usual location.
 5. Enter the individual device credentials and local IP of each of the four cameras. Leave any unused slot's Device ID and IP empty. Click **Save and apply**.
 6. Keep **Start automatically at Windows sign-in** checked. Future sign-ins automatically start the wall and configured decoders. It does not set up auto-login or bypass the Windows lock screen.
@@ -36,13 +36,15 @@ Assign DHCP reservations in your router for the cameras if possible, so they ret
 - **Camera settings → Add**: add more camera slots (max 32 UI slots, not a hardware performance guarantee). Remove affects the local configuration only.
 - **Exit app** in the header or **Alt+F4** while the wall is active: fully stop the dashboard and its managed decoders. Run **Stop.cmd** to close the installed app from Windows even if it is minimized or unresponsive. It preserves camera settings and startup preferences. To stop automatic startup, use Remove-Startup.cmd separately.
 
-Each decoder receives its own dynamically allocated RTSP/API port. Cameras start in a staggered sequence; teardown runs in background threads so retries do not block the UI. The dashboard retries crashed processes, playback errors and detected frame stalls. During initial setup, try one camera before filling all four slots.
+Each decoder receives its own dynamically allocated RTSP/API port. Cameras start in a staggered sequence, and playback waits for the decoder to begin receiving camera data (with a fallback for older decoder logs). If VLC fails, the dashboard first retries only the player up to three times, preserving the decoder session and its controls. Teardown runs in background threads so retries do not block the UI. The dashboard retries crashed processes, playback errors and detected frame stalls. During initial setup, try one camera before filling all four slots.
 
 ## Troubleshooting: connecting, live, then decoder exited/retry
 
 Select the affected camera, click **Diagnostics**, wait for the next failure, then click **Copy diagnostics**. Review the output and share the error lines (not private credentials). This shows the decoder's exit code and recent error messages. Disconnected (decoder 0) means the decoder process ended normally, not necessarily that the camera connection was healthy. The status alone does not identify the cause. The retry delay increases for repeated short-lived connections, up to 30 seconds.
 
 For controls, the button flashes and the sidebar reports whether the decoder accepted the request, failed with an HTTP error, or did not respond. Acceptance is not confirmation of physical movement; compatibility depends on the camera and decoder. If controls do not work, copy Diagnostics after pressing an affected button.
+
+If the diagnostics show successful authentication and a stream login, followed by "VLC playback unavailable", the issue is playback rather than credentials. Version 1.2.1 waits for the stream and retries the video client before restarting the decoder. If a freshly compiled upstream decoder still fails to play, select the previously working v1.0.3 executable in Settings; the new upstream main branch includes streaming changes in addition to siren support.
 
 Check that the camera's IP and ID are unique and current. Try viewing this camera alone; temporarily close other apps viewing that same camera. If the native decoder also exits when run manually with identical credentials, the issue may be in the camera/network or decoder rather than this viewer.
 
