@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.log
+settings.json
+settings.tmp
+*.exe
+*.dll
+.env
+*.zip
