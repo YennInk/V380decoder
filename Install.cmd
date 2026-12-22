@@ -7,6 +7,12 @@ if not defined PYEXE for /f "delims=" %%I in ('python -c "import sys; print(sys.
 if not defined PYEXE goto :noPython
 "%PYEXE%" -c "import sys, tkinter, struct; assert sys.version_info >= (3,10) and struct.calcsize('P') == 8" >nul 2>&1
 if errorlevel 1 goto :noPython
+call "%~dp0Stop.cmd" /quiet
+if errorlevel 1 (
+    echo Close the previous dashboard and run Install.cmd again.
+    pause
+    exit /b 1
+)
 set "INSTALL=%LOCALAPPDATA%\V380CCTV\app"
 if not exist "%INSTALL%" mkdir "%INSTALL%"
 copy /Y "%~dp0cctv.py" "%INSTALL%\cctv.py" >nul
@@ -15,6 +21,10 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
+copy /Y "%~dp0Stop.cmd" "%INSTALL%\Stop.cmd" >nul
+if errorlevel 1 goto :copyError
+copy /Y "%~dp0Stop-Wall.ps1" "%INSTALL%\Stop-Wall.ps1" >nul
+if errorlevel 1 goto :copyError
 for %%I in ("%PYEXE%") do set "PYW=%%~dpIpythonw.exe"
 if exist "%PYW%" (
     start "" "%PYW%" "%INSTALL%\cctv.py"
@@ -22,6 +32,11 @@ if exist "%PYW%" (
     start "" "%PYEXE%" "%INSTALL%\cctv.py"
 )
 exit /b 0
+
+:copyError
+echo Could not copy the shutdown utility.
+pause
+exit /b 1
 
 :noPython
 echo Python 3.10 or newer, 64-bit, with Tcl/Tk is required.
