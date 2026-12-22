@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP = "V380 CCTV Wall"
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 BASE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "V380CCTV"
 CONFIG = BASE / "settings.json"
 BG, PANEL, TILE, BORDER = "#101419", "#1a2028", "#090d11", "#323d49"
@@ -19,30 +19,61 @@ SIREN_ON = f"siren/on?seconds={SIREN_SECONDS}"
 SIREN_OFF = "siren/off"
 STOP_EVENT = "Local\\V380CCTVWallStop"
 
+def connection_source(cam):
+    # Settings written by older versions had no source field.
+    return str(cam.get("source","lan")).strip().lower()
+
 def blank(i):
-    return dict(name=f"Camera {i}", id="", ip="", username="admin", password="")
+    return dict(name=f"Camera {i}", id="", source="lan", ip="", username="admin", password="")
 
 def fresh():
     return dict(decoder="", vlc="", startup=True, cameras=[blank(i) for i in range(1, 5)])
 
 def configured(cam):
-    return bool(cam.get("id") and cam.get("ip") and cam.get("username"))
+    source=connection_source(cam)
+    return bool(cam.get("id") and cam.get("username") and
+                (source=="cloud" or (source=="lan" and cam.get("ip"))))
 
 def validate(cam):
+    source=connection_source(cam)
     cam = {k:str(cam.get(k,"")).strip() if k != "password" else str(cam.get(k,""))
            for k in ("name","id","ip","username","password")}
+    cam["source"]=source
     if not cam["name"]: raise ValueError("A camera name is required.")
-    if not cam["id"] and not cam["ip"]: return cam
-    if not cam["id"].isdigit(): raise ValueError(f"{cam['name']}: enter the numeric Device ID.")
-    try: ipaddress.IPv4Address(cam["ip"])
-    except ValueError: raise ValueError(f"{cam['name']}: enter its local IPv4 address.") from None
+    if source not in ("lan","cloud"): raise ValueError(f"{cam['name']}: choose LAN or Cloud.")
+    # A remembered LAN IP is ignored in cloud mode, including on an unused slot.
+    if not cam["id"] and not cam["password"] and (source=="cloud" or not cam["ip"]): return cam
+    if not re.fullmatch(r"[0-9]+",cam["id"]) or not 0<int(cam["id"])<=2147483647:
+        raise ValueError(f"{cam['name']}: enter its valid numeric Device ID.")
+    if source=="lan":
+        try: ipaddress.IPv4Address(cam["ip"])
+        except ValueError: raise ValueError(f"{cam['name']}: enter its local IPv4 address.") from None
     if not cam["username"]: raise ValueError(f"{cam['name']}: enter the device username.")
+    if not cam["password"]: raise ValueError(f"{cam['name']}: enter the device password.")
     return cam
 
+def validate_cameras(cameras):
+    cams=[validate(c) for c in cameras]
+    ids=[int(c["id"]) for c in cams if configured(c)]
+    if len(ids)!=len(set(ids)):
+        raise ValueError("Each configured camera must have a different Device ID.")
+    ips=[c["ip"] for c in cams if configured(c) and connection_source(c)=="lan"]
+    if len(ips)!=len(set(ips)):
+        raise ValueError("Each LAN camera must have a different local IP address.")
+    return cams
+
 def command(exe, cam, rtsp, http):
-    return [str(exe), "--id", cam["id"], "--username", cam["username"], "--password", cam["password"],
-            "--ip", cam["ip"], "--port", "8800", "--source", "lan", "--output", "rtsp",
-            "--rtsp-port", str(rtsp), "--http-port", str(http), "--enable-api", "--secure"]
+    source=connection_source(cam)
+    if source not in ("lan","cloud"):raise ValueError("Choose LAN or Cloud.")
+    args=[str(exe),"--id",cam["id"],"--username",cam["username"],"--password",cam["password"]]
+    if source=="lan":args+=["--ip",cam["ip"],"--port","8800"]
+    # Cloud relay discovery belongs to the upstream decoder; no IP supplied.
+    return args+["--source",source,"--output","rtsp","--rtsp-port",str(rtsp),
+                 "--http-port",str(http),"--enable-api","--secure"]
+
+def connection_waits(cam):
+    # Relay lookup and remote camera login can take longer than a local connection.
+    return (40,75,45) if connection_source(cam)=="cloud" else (15,30,30)
 
 def stream_uri(cam, port):
     user = urllib.parse.quote(cam["username"], safe="")
@@ -77,6 +108,7 @@ def load_config():
     if not CONFIG.exists(): return fresh()
     data=json.loads(CONFIG.read_text(encoding="utf-8"))
     for cam in data["cameras"]:
+        cam.setdefault("source","lan")
         blob=cam.pop("password_dpapi","")
         cam["password"]=crypt(base64.b64decode(blob),True).decode("utf-8") if blob else ""
     return data
@@ -263,7 +295,8 @@ class CameraRunner:
         self.control_queue=queue.Queue(maxsize=3);self.control_worker=None;self.control_closed=False
         self.box=tk.Frame(parent,bg=BORDER,highlightthickness=1,highlightbackground=BORDER)
         self.bar=tk.Frame(self.box,bg=PANEL); self.bar.pack(side="top",fill="x")
-        self.name=tk.Label(self.bar,text=f"{i+1:02d}   {cam['name']}",bg=PANEL,fg=FG,font=("Segoe UI",11,"bold"),anchor="w")
+        source_suffix=" · Cloud" if connection_source(cam)=="cloud" else ""
+        self.name=tk.Label(self.bar,text=f"{i+1:02d}   {cam['name']}{source_suffix}",bg=PANEL,fg=FG,font=("Segoe UI",11,"bold"),anchor="w")
         self.name.pack(side="left",padx=10,pady=7)
         self.label=tk.Label(self.bar,text=self.state,bg=PANEL,fg=MUTED,font=("Segoe UI",9))
         self.label.pack(side="right",padx=10)
@@ -322,7 +355,7 @@ class CameraRunner:
             # Let the decoder receive a keyframe and publish valid RTSP metadata.
             return now>=self.stream_ready_at+2
         # Older builds may not emit the marker; do not wait indefinitely.
-        return now-self.decoder_started>=15
+        return now-self.decoder_started>=connection_waits(self.cam)[0]
     def control_ready(self):
         return self.state=="Live" or bool(getattr(self,"stream_ready_at",0))
     def retry_player(self, reason, now):
@@ -363,7 +396,7 @@ class CameraRunner:
                     creationflags=subprocess.CREATE_NO_WINDOW)
                 threading.Thread(target=self.read_output,args=(self.proc,),daemon=True).start()
                 self.since=now; self.last_decoded=None; self.last_frame=now;self.live_since=None
-                self.status("Connecting")
+                self.status("Connecting via cloud" if connection_source(self.cam)=="cloud" else "Connecting")
             except Exception as exc:
                 self.log(type(exc).__name__+": "+str(exc));self.retry("Could not start decoder")
             return
@@ -373,7 +406,7 @@ class CameraRunner:
         if not self.p:
             if now<self.next_playback:return
             if not self.playback_ready(now):
-                self.status("Waiting for camera stream");return
+                self.status("Waiting for cloud stream" if connection_source(self.cam)=="cloud" else "Waiting for camera stream");return
             if listening(self.rtsp):
                 try:
                     self.placeholder.place_forget()
@@ -382,7 +415,8 @@ class CameraRunner:
                     self.status("Buffering"); self.owner.sync_audio()
                 except Exception as exc:
                     self.log(type(exc).__name__+": "+str(exc));self.retry_player("Playback error",now)
-            elif now-self.decoder_started>30:self.retry("Camera offline")
+            elif now-self.decoder_started>connection_waits(self.cam)[1]:
+                self.retry("Cloud connection unavailable" if connection_source(self.cam)=="cloud" else "Camera offline")
             return
         state=self.owner.vlc.lib.libvlc_media_player_get_state(self.p)
         if state==3:
@@ -397,12 +431,12 @@ class CameraRunner:
             if not have_stats:
                 self.last_frame=now
                 if self.live_since is None:self.live_since=now
-            if now-self.last_frame>30:
+            if now-self.last_frame>connection_waits(self.cam)[2]:
                 self.retry_player("Stream stalled",now);return
             self.status("Live" if self.last_decoded or not have_stats else "Buffering")
             if self.live_since is not None and now-self.live_since>=30 and now-self.last_frame<10:
                 self.failures=0;self.playback_failures=0
-        elif state in (5,6,7) or now-self.since>30:
+        elif state in (5,6,7) or now-self.since>connection_waits(self.cam)[2]:
             self.retry_player(f"VLC playback unavailable (state {state})",now)
         else:
             self.live_since=None;self.status("Buffering")
@@ -774,8 +808,8 @@ class App:
         if self.closing or self.applying:return
         if self.dialog and self.dialog.winfo_exists():self.dialog.lift();return
         self.dialog=tk.Toplevel(self.root);w=self.dialog
-        w.title("Camera settings");w.configure(bg=PANEL);w.geometry("780x555");w.transient(self.root);w.grab_set()
-        w.minsize(690,510)
+        w.title("Camera settings");w.configure(bg=PANEL);w.geometry(f"810x{min(630,max(540,self.root.winfo_screenheight()-70))}");w.transient(self.root);w.grab_set()
+        w.minsize(710,540)
         def cancel():
             w.destroy();self.dialog=None
         w.protocol("WM_DELETE_WINDOW",cancel)
@@ -803,21 +837,40 @@ class App:
         lb.pack(fill="both",expand=True)
         side_buttons=tk.Frame(left,bg=PANEL);side_buttons.pack(fill="x",pady=5)
         form=tk.Frame(center,bg=PANEL);form.pack(side="left",fill="both",expand=True)
-        keys=[("name","Display name"),("id","Device ID"),("ip","Local IP address"),("username","Device username"),("password","Device password")]
+        keys=[("name","Display name"),("source","Connection mode"),("id","Device ID"),
+              ("ip","Local IP address (LAN only)"),("username","Device username"),("password","Device password")]
         vars={k:tk.StringVar() for k,_ in keys}
+        entries={}
         for k,label in keys:
             tk.Label(form,text=label,anchor="w",bg=PANEL,fg=MUTED,font=("Segoe UI",10)).pack(fill="x",pady=(4,1))
-            ttk.Entry(form,textvariable=vars[k],show="*" if k=="password" else "").pack(fill="x")
-        tk.Label(form,text="Leave Device ID and IP blank for unused slots.\nUse your camera credentials, not the V380 account login.",bg=PANEL,fg=MUTED,anchor="w",justify="left",wraplength=360).pack(fill="x",pady=8)
+            if k=="source":
+                entry=ttk.Combobox(form,textvariable=vars[k],values=("LAN","Cloud"),state="readonly")
+            else:
+                entry=ttk.Entry(form,textvariable=vars[k],show="*" if k=="password" else "")
+            entry.pack(fill="x");entries[k]=entry
+        help_label=tk.Label(form,text="",bg=PANEL,fg=MUTED,anchor="w",justify="left",wraplength=370)
+        help_label.pack(fill="x",pady=6)
+        def sync_mode(*_):
+            cloud=vars["source"].get()=="Cloud"
+            entries["ip"].configure(state="disabled" if cloud else "normal")
+            help_label.configure(text=("Cloud uses V380's relay over the internet. IP is not needed."
+                if cloud else "LAN uses the camera's local IP address.")+
+                "\nUse device credentials, not the V380 account. Leave ID and password empty for unused slots.")
+        vars["source"].trace_add("write",sync_mode)
         current=[None]
         def stash():
             if current[0] is not None and current[0]<len(work):
                 work[current[0]]={k:v.get() for k,v in vars.items()}
+                work[current[0]]["source"]=work[current[0]]["source"].lower()
         def refresh(i):
             lb.delete(0,"end")
-            for j,c in enumerate(work):lb.insert("end",f"{j+1}. {c['name']}")
+            for j,c in enumerate(work):
+                suffix=" · Cloud" if connection_source(c)=="cloud" else ""
+                lb.insert("end",f"{j+1}. {c['name']}{suffix}")
             lb.selection_set(i);lb.activate(i);current[0]=i
-            for k,v in vars.items():v.set(work[i].get(k,""))
+            for k,v in vars.items():
+                v.set(("Cloud" if connection_source(work[i])=="cloud" else "LAN")
+                      if k=="source" else work[i].get(k,""))
         def selected(e):
             val=lb.curselection()
             if val and val[0]!=current[0]:
@@ -843,11 +896,7 @@ class App:
             try:
                 exe=Path(decoder.get()).expanduser()
                 if not exe.is_file():raise ValueError("Select the extracted V380Decoder.exe.")
-                newcams=[validate(c) for c in work]
-                ids=[c["id"] for c in newcams if configured(c)]
-                if len(ids)!=len(set(ids)):raise ValueError("Each configured camera must have a different Device ID.")
-                ips=[c["ip"] for c in newcams if configured(c)]
-                if len(ips)!=len(set(ips)):raise ValueError("Each configured camera must have a different local IP address.")
+                newcams=validate_cameras(work)
                 vdir=vlc.get().strip()
                 if vdir and not (Path(vdir)/"libvlc.dll").is_file():raise ValueError("Select VLC's actual install folder.")
                 data=dict(decoder=str(exe.resolve()),vlc=vdir,startup=start.get(),cameras=newcams)
