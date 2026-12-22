@@ -8,12 +8,13 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP = "V380 CCTV Wall"
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 BASE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "V380CCTV"
 CONFIG = BASE / "settings.json"
 BG, PANEL, TILE, BORDER = "#101419", "#1a2028", "#090d11", "#323d49"
 FG, MUTED, ACCENT, GOOD, WARN = "#e9eef4", "#a2afbf", "#308779", "#61c9a7", "#e5b475"
-HOTKEY = "Ctrl+Alt+C"
+HOTKEY = "F9"
+STOP_EVENT = "Local\\V380CCTVWallStop"
 
 def blank(i):
     return dict(name=f"Camera {i}", id="", ip="", username="admin", password="")
@@ -198,8 +199,16 @@ def api_post(port, cam, action):
     req=urllib.request.Request(f"http://127.0.0.1:{port}/api/{action}",data=b"",method="POST",
                                headers={"Authorization":"Basic "+auth})
     # Do not use proxy configuration for loopback requests.
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=3) as response:
-        return 200 <= response.status < 300
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=5) as response:
+        body=response.read(4096).decode("utf-8","replace").strip()
+        try: payload=json.loads(body)
+        except ValueError: payload=None
+        if isinstance(payload,dict):
+            if (payload.get("success") is False or payload.get("ok") is False or
+                payload.get("error") or str(payload.get("status","")).lower() in ("error","failed","failure")):
+                raise RuntimeError(str(payload.get("error") or payload.get("message") or "Decoder rejected command"))
+        if not 200 <= response.status < 300:raise RuntimeError(f"HTTP {response.status}")
+        return True
 
 def sanitize_decoder_line(line, cam):
     """Keep useful decoder errors without exposing credentials or connection URLs."""
@@ -225,7 +234,8 @@ def sanitize_decoder_line(line, cam):
 class CameraRunner:
     def __init__(self, owner, cam, i, parent):
         self.owner=owner; self.cam=cam; self.index=i; self.proc=None; self.p=None; self.media=None
-        self.rtsp=0; self.http=0; self.since=0; self.next_attempt=0; self.failures=0
+        self.rtsp=0; self.http=0; self.since=0; self.next_attempt=time.monotonic()+i*1.2; self.failures=0
+        self.cleanup=None; self.vlc=owner.vlc
         self.last_decoded=None; self.last_frame=0; self.live_since=None; self.state="Not configured"
         self.logs=deque(maxlen=100);self.log_lock=threading.Lock()
         self.box=tk.Frame(parent,bg=BORDER,highlightthickness=1,highlightbackground=BORDER)
@@ -237,8 +247,9 @@ class CameraRunner:
         self.video=tk.Frame(self.box,bg=TILE); self.video.pack(fill="both",expand=True)
         self.placeholder=tk.Label(self.video,text="Configure this camera",bg=TILE,fg=MUTED,font=("Segoe UI",13))
         self.placeholder.place(relx=.5,rely=.5,anchor="center")
-        self.name.bind("<Button-1>",lambda e:owner.select(i,False))
-        self.name.bind("<Double-Button-1>",lambda e:owner.select(i,True))
+        for widget in (self.name,self.bar,self.label,self.placeholder):
+            widget.bind("<Button-1>",lambda e:owner.select(i))
+            widget.bind("<Double-Button-1>",lambda e:owner.show_single(i))
         self.enabled=configured(cam)
     def log(self, text):
         clean=sanitize_decoder_line(text,self.cam)
@@ -261,15 +272,22 @@ class CameraRunner:
             self.placeholder.configure(text=s)
             self.placeholder.place(relx=.5,rely=.5,anchor="center")
     def stop(self):
-        if self.p:
-            self.owner.vlc.close_player(self.p,self.media)
-        self.p=self.media=None
-        if self.proc:
-            if self.proc.poll() is None:
-                self.proc.terminate()
-                try:self.proc.wait(timeout=.7)
-                except subprocess.TimeoutExpired:self.proc.kill()
-            self.proc=None
+        # Detach handles before starting teardown, so UI actions never use released players.
+        proc,p,m,vlc=self.proc,self.p,self.media,self.vlc
+        self.proc=self.p=self.media=None
+        if not (proc or p or m):return
+        def cleanup():
+            try:
+                if proc and proc.poll() is None:
+                    proc.terminate()
+                    try:proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:proc.kill();proc.wait(timeout=2)
+            except (OSError,subprocess.TimeoutExpired) as exc:self.log("Shutdown: "+str(exc))
+            finally:
+                if vlc and (p or m):vlc.close_player(p,m)
+        self.cleanup=threading.Thread(target=cleanup,daemon=True);self.cleanup.start()
+    def stopping(self):
+        return self.cleanup is not None and self.cleanup.is_alive()
     def retry(self, reason):
         self.log(reason)
         self.stop(); self.failures=min(self.failures+1,6);self.live_since=None
@@ -277,7 +295,7 @@ class CameraRunner:
         self.next_attempt=time.monotonic()+delay
         self.status(reason+f" / retry {delay}s")
     def tick(self, now):
-        if not self.enabled:return
+        if not self.enabled or self.stopping():return
         if not self.owner.ready:
             self.status("Setup required"); return
         if not self.proc:
@@ -295,7 +313,8 @@ class CameraRunner:
                 self.log(type(exc).__name__+": "+str(exc));self.retry("Could not start decoder")
             return
         if self.proc.poll() is not None:
-            self.retry(f"Decoder exited ({self.proc.returncode})"); return
+            code=self.proc.returncode
+            self.retry(f"Disconnected (decoder {code})" if code==0 else f"Decoder exited ({code})"); return
         if not self.p:
             if listening(self.rtsp):
                 try:
@@ -309,15 +328,22 @@ class CameraRunner:
             return
         state=self.owner.vlc.lib.libvlc_media_player_get_state(self.p)
         if state==3:
-            self.status("Live")
             self.since=now
-            if self.live_since is None:self.live_since=now
-            if now-self.live_since>=30 and now-self.last_frame<10:self.failures=0
             stats=VLCStats()
-            if self.owner.vlc.lib.libvlc_media_get_stats(self.media,C.byref(stats)):
-                if self.last_decoded is None or stats.decoded_video!=self.last_decoded:
-                    self.last_decoded=stats.decoded_video; self.last_frame=now
-                elif now-self.last_frame>30:self.retry("Stream stalled")
+            have_stats=self.owner.vlc.lib.libvlc_media_get_stats(self.media,C.byref(stats))
+            if have_stats and stats.decoded_video>0 and stats.decoded_video!=self.last_decoded:
+                self.last_decoded=stats.decoded_video; self.last_frame=now
+                if self.live_since is None:self.live_since=now
+            # Some libVLC builds do not report statistics. Fall back to Playing
+            # rather than treating every such stream as stalled.
+            if not have_stats:
+                self.last_frame=now
+                if self.live_since is None:self.live_since=now
+            if now-self.last_frame>30:
+                self.retry("Stream stalled");return
+            self.status("Live" if self.last_decoded or not have_stats else "Buffering")
+            if self.live_since is not None and now-self.live_since>=30 and now-self.last_frame<10:
+                self.failures=0
         elif state in (5,6,7) or now-self.since>30:
             self.retry("Stream unavailable")
         else:
@@ -334,7 +360,7 @@ class Hotkey(threading.Thread):
         self.tid=k.GetCurrentThreadId(); msg=W.MSG()
         # Create the message queue before registering the thread hotkey.
         u.PeekMessageW(C.byref(msg),None,0,0,0)
-        if not u.RegisterHotKey(None,1,0x0002|0x0001|0x4000,ord("C")):
+        if not u.RegisterHotKey(None,1,0x4000,0x78):
             self.events.put(("hotkey",False));return
         self.events.put(("hotkey",True))
         try:
@@ -345,14 +371,18 @@ class Hotkey(threading.Thread):
         if self.tid:C.windll.user32.PostThreadMessageW(self.tid,0x12,0,0)
 
 class App:
-    def __init__(self,root):
+    def __init__(self,root,stop_event=None):
+        self.stop_event=stop_event; self.applying=False; self.control_seq=0
         self.root=root; self.events=queue.Queue(); self.hidden=False; self.hotkey_ok=False
         self.selected=0; self.single=False; self.audio=False; self.runners=[]; self.vlc=None
         self.dialog=None; self.ready=False; self.generation=0; self.closing=False
         self.root.title(APP); self.root.configure(bg=BG); self.root.protocol("WM_DELETE_WINDOW",self.quit)
         self.root.geometry("1100x700"); self.root.attributes("-fullscreen",True)
         self.root.bind("<Escape>",lambda e:self.toggle() if not self.dialog else None)
-        self.root.bind("<Control-Alt-c>",lambda e:self.toggle() if not self.hotkey_ok and not self.dialog else None)
+        self.root.bind("<F9>",lambda e:self.toggle() if not self.hotkey_ok and not self.dialog else None)
+        self.root.bind("<F11>",lambda e:self.toggle_single() if not self.dialog else None)
+        for n in range(1,10):
+            self.root.bind(str(n),lambda e,n=n:self.select(n-1) if not self.dialog else None)
         try:self.data=load_config()
         except Exception:
             self.data=fresh()
@@ -373,50 +403,59 @@ class App:
         tk.Label(parent,text=text,bg=PANEL,fg=MUTED,font=("Segoe UI",10,"bold"),anchor="w").pack(fill="x",padx=12,pady=(10,5))
     def build(self):
         header=tk.Frame(self.root,bg=PANEL);header.pack(fill="x",side="top")
-        tk.Label(header,text="CCTV WALL",bg=PANEL,fg=FG,font=("Segoe UI",15,"bold")).pack(side="left",padx=15,pady=10)
+        tk.Label(header,text=f"CCTV WALL  v{VERSION}",bg=PANEL,fg=FG,font=("Segoe UI",15,"bold")).pack(side="left",padx=15,pady=10)
         self.summary=tk.Label(header,text="",bg=PANEL,fg=MUTED,font=("Segoe UI",10))
         self.summary.pack(side="left")
         self.clock=tk.Label(header,bg=PANEL,fg=MUTED,font=("Segoe UI",11))
         self.clock.pack(side="right",padx=14)
+        self.button(header,"Exit app",self.quit,bg="#8b3d45",pady=5).pack(side="right",padx=8)
+        self.button(header,"Windows  [F9]",self.toggle,bg=ACCENT,pady=5).pack(side="right")
         body=tk.Frame(self.root,bg=BG);body.pack(fill="both",expand=True)
-        self.side=tk.Frame(body,bg=PANEL,width=242)
+        self.side=tk.Frame(body,bg=PANEL,width=250)
         self.side.pack(side="right",fill="y",padx=(4,0));self.side.pack_propagate(False)
         self.area=tk.Frame(body,bg=BG);self.area.pack(side="left",fill="both",expand=True,padx=5,pady=5)
-        self.heading(self.side,"VIEW")
+        # Reserve bottom space first: these controls stay visible on shorter monitors.
+        bottom=tk.Frame(self.side,bg=PANEL);bottom.pack(side="bottom",fill="x",padx=10,pady=(3,8))
+        tools_row=tk.Frame(bottom,bg=PANEL);tools_row.pack(fill="x",pady=2)
+        self.button(tools_row,"Settings",self.settings,padx=4,pady=5).pack(side="left",fill="x",expand=True,padx=(0,2))
+        self.button(tools_row,"Diagnostics",self.show_diagnostics,padx=4,pady=5).pack(side="left",fill="x",expand=True,padx=(2,0))
+        self.hotkey_label=tk.Label(bottom,text="F9  Windows / CCTV\nF11  Single / grid    |    1–9  Select\nAlt + F4  Exit app",bg=PANEL,fg=MUTED,
+                                  font=("Segoe UI",9),justify="left",anchor="w")
+        self.hotkey_label.pack(fill="x",pady=3)
+        self.heading(self.side,"SELECT CAMERA  [1–9]")
         self.number_host=tk.Frame(self.side,bg=PANEL);self.number_host.pack(fill="x",padx=12)
-        self.grid_btn=self.button(self.side,"All cameras",self.grid_mode);self.grid_btn.pack(fill="x",padx=12,pady=5)
-        self.heading(self.side,"SELECTED CAMERA")
-        self.selected_label=tk.Label(self.side,text="",bg=PANEL,fg=FG,font=("Segoe UI",12,"bold"),wraplength=205,anchor="w")
-        self.selected_label.pack(fill="x",padx=12)
+        self.selected_label=tk.Label(self.side,text="",bg=PANEL,fg=FG,font=("Segoe UI",11,"bold"),wraplength=220,anchor="w")
+        self.selected_label.pack(fill="x",padx=12,pady=(4,0))
+        self.grid_btn=self.button(self.side,"Single camera  [F11]",self.toggle_single,pady=6)
+        self.grid_btn.pack(fill="x",padx=12,pady=(5,2))
         self.heading(self.side,"ROTATION")
         d=tk.Frame(self.side,bg=PANEL);d.pack(padx=12,pady=(0,3),fill="x")
         for j in range(3):d.grid_columnconfigure(j,weight=1,uniform="d")
-        self.controls=[]
+        self.controls=[];self.action_buttons={}
         for title,direction,r,c in [("↑","up",0,1),("←","left",1,0),("→","right",1,2),("↓","down",2,1)]:
             b=self.button(d,title,lambda direction=direction:self.control("ptz/"+direction),font=("Segoe UI",15,"bold"),pady=3)
-            b.grid(row=r,column=c,sticky="ew",padx=2,pady=2);self.controls.append(b)
+            b.grid(row=r,column=c,sticky="ew",padx=2,pady=2);self.controls.append(b);self.action_buttons["ptz/"+direction]=b
         tk.Label(d,text="PTZ",bg=PANEL,fg=MUTED,font=("Segoe UI",9)).grid(row=1,column=1)
         self.heading(self.side,"LIGHT")
         light=tk.Frame(self.side,bg=PANEL);light.pack(fill="x",padx=12)
         for txt,mode in [("On","on"),("Off","off"),("Auto","auto")]:
             b=self.button(light,txt,lambda mode=mode:self.control("light/"+mode),padx=4,pady=7)
-            b.pack(side="left",fill="x",expand=True,padx=2);self.controls.append(b)
+            b.pack(side="left",fill="x",expand=True,padx=2);self.controls.append(b);self.action_buttons["light/"+mode]=b
         self.heading(self.side,"SPEAKER")
         self.audio_btn=self.button(self.side,"Audio: muted",self.audio_toggle)
         self.audio_btn.pack(fill="x",padx=12,pady=2)
         self.feedback=tk.Label(self.side,text="",bg=PANEL,fg=WARN,font=("Segoe UI",9),wraplength=210,justify="left",anchor="w")
         self.feedback.pack(fill="x",padx=12,pady=4)
-        bottom=tk.Frame(self.side,bg=PANEL);bottom.pack(side="bottom",fill="x",padx=12,pady=12)
-        tools_row=tk.Frame(bottom,bg=PANEL);tools_row.pack(fill="x",pady=3)
-        self.button(tools_row,"Settings",self.settings,padx=4).pack(side="left",fill="x",expand=True,padx=(0,2))
-        self.button(tools_row,"Diagnostics",self.show_diagnostics,padx=4).pack(side="left",fill="x",expand=True,padx=(2,0))
-        self.button(bottom,"Windows mode",self.toggle,bg=ACCENT).pack(fill="x",pady=3)
-        self.button(bottom,"Exit",self.quit,bg=PANEL,fg=MUTED,pady=3).pack(fill="x")
-        self.hotkey_label=tk.Label(bottom,text=HOTKEY+"   ·   Toggle",bg=PANEL,fg=MUTED,font=("Segoe UI",9))
-        self.hotkey_label.pack(pady=3)
     def apply(self,data):
-        self.generation+=1
-        for r in self.runners:r.stop();r.box.destroy()
+        if self.closing:return
+        self.generation+=1;self.applying=True
+        for r in self.runners:r.stop()
+        self._finish_apply(data)
+    def _finish_apply(self,data):
+        if self.closing:return
+        if any(r.stopping() for r in self.runners):
+            self.root.after(100,lambda:self._finish_apply(data));return
+        for r in self.runners:r.box.destroy()
         self.runners=[]
         if self.vlc:
             self.vlc.shutdown();self.vlc=None
@@ -427,24 +466,23 @@ class App:
         except Exception as e:self.feedback.configure(text=str(e))
         for i,cam in enumerate(data["cameras"]):
             self.runners.append(CameraRunner(self,cam,i,self.area))
-        self.rebuild_numbers();self.render()
+        self.rebuild_numbers();self.render();self.applying=False
         if self.ready:self.feedback.configure(text="Ready")
         self.sync_audio()
     def rebuild_numbers(self):
         for child in self.number_host.winfo_children():child.destroy()
         self.num=[]
-        # Scroll selector for larger installations; first four buttons always in view.
-        canvas=tk.Canvas(self.number_host,bg=PANEL,highlightthickness=0,height=72)
-        scroll=ttk.Scrollbar(self.number_host,orient="vertical",command=canvas.yview)
-        canvas.configure(yscrollcommand=scroll.set);canvas.pack(side="left",fill="x",expand=True)
-        if len(self.runners)>8:scroll.pack(side="right",fill="y")
-        inner=tk.Frame(canvas,bg=PANEL);win=canvas.create_window((0,0),window=inner,anchor="nw")
-        canvas.bind("<Configure>",lambda e:canvas.itemconfigure(win,width=e.width))
-        inner.bind("<Configure>",lambda e:canvas.configure(scrollregion=canvas.bbox("all")))
-        for col in range(4):inner.grid_columnconfigure(col,weight=1,uniform="cams")
-        for i in range(len(self.runners)):
-            b=self.button(inner,str(i+1),lambda i=i:self.select(i,True),padx=2,pady=5)
+        # Direct clickable buttons; a compact dropdown supports slots beyond eight.
+        for col in range(4):self.number_host.grid_columnconfigure(col,weight=1,uniform="cams")
+        for i in range(min(8,len(self.runners))):
+            b=self.button(self.number_host,str(i+1),lambda i=i:self.select(i),padx=2,pady=5)
             b.grid(row=i//4,column=i%4,sticky="ew",padx=2,pady=2);self.num.append(b)
+        self.more=None
+        if len(self.runners)>8:
+            self.more=ttk.Combobox(self.number_host,state="readonly",
+                values=[f"{i+1}: {r.cam['name']}" for i,r in enumerate(self.runners)],width=14)
+            self.more.grid(row=2,columnspan=4,sticky="ew",pady=3)
+            self.more.bind("<<ComboboxSelected>>",lambda e:self.select(self.more.current()))
     def render(self):
         for r in self.runners:r.box.grid_forget()
         for n in range(32):
@@ -460,26 +498,42 @@ class App:
             for j in range(cols):self.area.grid_columnconfigure(j,weight=1,uniform="cols")
             for j in range(rows):self.area.grid_rowconfigure(j,weight=1,uniform="rows")
             for i,r in enumerate(self.runners):r.box.grid(row=i//cols,column=i%cols,sticky="nsew",padx=3,pady=3)
+        self.update_selection()
+    def update_selection(self):
+        if not self.runners:return
         for i,r in enumerate(self.runners):
-            r.box.configure(highlightbackground=ACCENT if i==self.selected else BORDER)
-            self.num[i].configure(bg=ACCENT if i==self.selected else "#303a46")
-        self.grid_btn.configure(bg=ACCENT if not self.single else "#303a46")
-        self.selected_label.configure(text=self.runners[self.selected].cam["name"])
-        self.root.update_idletasks()
-    def select(self,i,single):
-        self.selected=i
-        if single:self.single=True
-        self.feedback.configure(text="")
-        self.render();self.sync_audio()
-    def grid_mode(self):
-        self.single=False;self.render()
+            selected=i==self.selected
+            r.box.configure(highlightbackground=GOOD if selected else BORDER,highlightcolor=GOOD if selected else BORDER)
+            r.name.configure(fg=GOOD if selected else FG)
+        for i,b in enumerate(self.num):b.configure(bg=ACCENT if i==self.selected else "#303a46")
+        if self.more is not None:self.more.current(self.selected)
+        self.grid_btn.configure(text="Back to grid  [F11]" if self.single else "Single camera  [F11]",
+                                bg=ACCENT if self.single else "#303a46")
+        self.selected_label.configure(text=f"Selected: {self.selected+1} · {self.runners[self.selected].cam['name']}")
+    def select(self,i):
+        if self.closing or self.applying or not 0<=i<len(self.runners):return
+        changed=i!=self.selected;self.selected=i
+        if changed:
+            self.control_seq+=1;self.feedback.configure(text=f"Camera {i+1} selected",fg=GOOD)
+        if self.single and changed:self.render()
+        else:self.update_selection()
+        self.sync_audio()
+    def show_single(self,i):
+        self.select(i)
+        if not self.single:self.toggle_single()
+    def toggle_single(self):
+        if not self.runners or self.closing or self.applying:return
+        self.single=not self.single;self.render()
     def sync_audio(self):
         for i,r in enumerate(self.runners):r.set_audio(self.audio and not self.hidden and i==self.selected)
         self.audio_btn.configure(text="Audio: on" if self.audio else "Audio: muted",bg=ACCENT if self.audio else "#303a46")
     def audio_toggle(self):
+        if self.closing or self.applying:return
+        self.control_seq+=1
         self.audio=not self.audio;self.sync_audio()
+        self.feedback.configure(text="Selected camera audio on" if self.audio else "Audio muted",fg=GOOD)
     def show_diagnostics(self):
-        if not self.runners:return
+        if not self.runners or self.applying or self.closing:return
         if self.dialog and self.dialog.winfo_exists():self.dialog.lift();return
         runner=self.runners[self.selected]
         w=tk.Toplevel(self.root);self.dialog=w
@@ -504,62 +558,73 @@ class App:
         self.button(bar,"Close",close).pack(side="right")
         w.protocol("WM_DELETE_WINDOW",close);refresh()
     def control(self, action):
-        if not self.runners:return
-        r=self.runners[self.selected]
-        if not r.proc or not r.p:
-            self.feedback.configure(text="Camera is not connected.");return
-        self.feedback.configure(text="Sending command…")
-        generation=self.generation; index=self.selected
+        if not self.runners or self.applying or self.closing:return
+        r=self.runners[self.selected]; label=action.replace("/"," ").title()
+        button=self.action_buttons[action]
+        button.configure(bg=ACCENT,relief="sunken")
+        self.root.after(220,lambda:button.configure(bg="#303a46",relief="flat"))
+        self.control_seq+=1;seq=self.control_seq
+        if not r.proc or r.proc.poll() is not None:
+            self.feedback.configure(text=f"Camera {r.index+1} is not connected.",fg=WARN);return
+        self.feedback.configure(text=f"Camera {r.index+1}: sending {label}…",fg=FG)
+        generation=self.generation;index=self.selected;port=r.http
         def call():
             try:
-                api_post(r.http,r.cam,action); result="Command sent."
+                api_post(port,r.cam,action); result=f"{label}: accepted by decoder";ok=True
             except urllib.error.HTTPError as e:
-                result=f"Control unavailable (HTTP {e.code})."
-            except Exception:result="Camera control did not respond."
-            self.events.put(("control",(generation,index,result)))
+                result=f"{label}: HTTP {e.code}";ok=False
+            except Exception as e:
+                result=f"{label}: "+(sanitize_decoder_line(str(e),r.cam) or type(e).__name__);ok=False
+            r.log("Control: "+result)
+            self.events.put(("control",(generation,index,seq,result,ok)))
         threading.Thread(target=call,daemon=True).start()
     def tick(self):
         if self.closing:return
         now=time.monotonic()
-        for r in self.runners:r.tick(now)
+        if not self.applying:
+            for r in self.runners:r.tick(now)
         self.sync_audio()
         count=sum(r.state=="Live" for r in self.runners)
         self.summary.configure(text=f"{count}/{len(self.runners)} live")
         self.clock.configure(text=time.strftime("%H:%M:%S"))
-        active=bool(self.runners and self.runners[self.selected].state=="Live")
-        for b in self.controls:b.configure(state="normal" if active else "disabled")
+        # Allow clicks even offline so the user gets an explanation, not an inert button.
+        for b in self.controls:b.configure(state="disabled" if self.applying else "normal")
         self.root.after(1000,self.tick)
     def poll(self):
         if self.closing:return
+        if self.stop_event and C.windll.kernel32.WaitForSingleObject(self.stop_event,0)==0:
+            self.quit();return
         while True:
             try:kind,val=self.events.get_nowait()
             except queue.Empty:break
             if kind=="hotkey":
                 self.hotkey_ok=val
-                if not val:self.hotkey_label.configure(text="Hotkey unavailable; use taskbar")
+                if not val:self.hotkey_label.configure(text="F9 unavailable globally; use taskbar\nF11  Single / grid    |    1–9  Select\nAlt + F4  Exit app")
             elif kind=="toggle":self.toggle()
             elif kind=="control":
-                gen,i,result=val
-                if gen==self.generation and i==self.selected:self.feedback.configure(text=result)
+                gen,i,seq,result,ok=val
+                if gen==self.generation and i==self.selected and seq==self.control_seq:
+                    self.feedback.configure(text=result,fg=GOOD if ok else WARN)
         self.root.after(100,self.poll)
     def toggle(self):
+        if self.closing:return
         if self.dialog and self.dialog.winfo_exists():return
         if self.hidden:
             self.hidden=False
+            self.root.unbind("<Map>")
             self.root.deiconify();self.root.attributes("-fullscreen",True)
-            self.root.lift();self.root.focus_force();self.sync_audio();self.render()
+            self.root.lift();self.root.focus_force();self.sync_audio()
         else:
             self.hidden=True;self.sync_audio()
-            if self.hotkey_ok:self.root.withdraw()
-            else:
-                self.root.attributes("-fullscreen",False);self.root.iconify()
-                # taskbar restoration should restore fullscreen and audio state
-                def resume(e):
-                    if e.widget is self.root and self.hidden:
-                        self.root.unbind("<Map>");self.hidden=False
-                        self.root.attributes("-fullscreen",True);self.sync_audio()
-                self.root.bind("<Map>",resume)
+            self.root.attributes("-fullscreen",False);self.root.iconify()
+            # The taskbar is also a recovery path even when F9 is registered.
+            def resume(e):
+                if e.widget is self.root and self.hidden and not self.closing:
+                    self.root.unbind("<Map>");self.hidden=False
+                    self.root.attributes("-fullscreen",True);self.sync_audio()
+            self.root.bind("<Map>",resume)
     def settings(self):
+        if self.closing or self.applying:return
         if self.dialog and self.dialog.winfo_exists():self.dialog.lift();return
         self.dialog=tk.Toplevel(self.root);w=self.dialog
         w.title("Camera settings");w.configure(bg=PANEL);w.geometry("780x555");w.transient(self.root);w.grab_set()
@@ -634,6 +699,8 @@ class App:
                 newcams=[validate(c) for c in work]
                 ids=[c["id"] for c in newcams if configured(c)]
                 if len(ids)!=len(set(ids)):raise ValueError("Each configured camera must have a different Device ID.")
+                ips=[c["ip"] for c in newcams if configured(c)]
+                if len(ips)!=len(set(ips)):raise ValueError("Each configured camera must have a different local IP address.")
                 vdir=vlc.get().strip()
                 if vdir and not (Path(vdir)/"libvlc.dll").is_file():raise ValueError("Select VLC's actual install folder.")
                 data=dict(decoder=str(exe.resolve()),vlc=vdir,startup=start.get(),cameras=newcams)
@@ -645,9 +712,15 @@ class App:
         self.button(foot,"Save and apply",save,bg=ACCENT).pack(side="right")
         self.button(foot,"Cancel",cancel).pack(side="right",padx=5)
     def quit(self):
-        if not messagebox.askyesno(APP,"Close the wall and stop its decoder processes?"):return
+        if self.closing:return
         self.closing=True;self.hotkey.close()
+        if self.dialog and self.dialog.winfo_exists():self.dialog.destroy()
+        self.root.withdraw()
         for r in self.runners:r.stop()
+        self._finish_quit()
+    def _finish_quit(self):
+        if any(r.stopping() for r in self.runners):
+            self.root.after(100,self._finish_quit);return
         if self.vlc:self.vlc.shutdown()
         self.root.destroy()
 
@@ -659,11 +732,18 @@ def main():
     mutex=C.windll.kernel32.CreateMutexW(None,False,"Local\\V380CCTVWall")
     exists=(C.windll.kernel32.GetLastError()==183)
     root=tk.Tk()
+    C.windll.kernel32.CloseHandle.argtypes=[C.c_void_p]
     if exists:
-        root.withdraw();messagebox.showinfo(APP,"Already running. Press "+HOTKEY+" to bring it back.");root.destroy();return
+        root.withdraw();messagebox.showinfo(APP,"Already running. Press "+HOTKEY+" to bring it back.");root.destroy()
+        if mutex:C.windll.kernel32.CloseHandle(mutex)
+        return
+    k=C.windll.kernel32
+    k.CreateEventW.argtypes=[C.c_void_p,W.BOOL,W.BOOL,W.LPCWSTR];k.CreateEventW.restype=C.c_void_p
+    k.WaitForSingleObject.argtypes=[C.c_void_p,W.DWORD];k.WaitForSingleObject.restype=W.DWORD
+    event=k.CreateEventW(None,True,False,STOP_EVENT)
     try:
-        app=App(root);root.mainloop()
+        app=App(root,event);root.mainloop()
     finally:
-        C.windll.kernel32.CloseHandle.argtypes=[C.c_void_p]
+        if event:k.CloseHandle(event)
         if mutex:C.windll.kernel32.CloseHandle(mutex)
 if __name__=="__main__": main()
