@@ -1,7 +1,7 @@
 import base64, json, tempfile, threading, unittest
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 import cctv
 
 class Tests(unittest.TestCase):
@@ -61,4 +61,49 @@ class Tests(unittest.TestCase):
             self.assertTrue(cctv.api_post(server.server_port,self.cam,"ptz/up"))
             self.assertEqual(received,[("/api/ptz/up","Basic "+base64.b64encode(b"test:p@ss:/ word!").decode())])
         finally:server.shutdown();server.server_close();thread.join()
+    def test_selection_independent_from_single_view(self):
+        app=cctv.App.__new__(cctv.App)
+        app.runners=[Mock() for _ in range(4)]
+        app.closing=False;app.applying=False;app.selected=0;app.single=False;app.control_seq=0
+        app.feedback=Mock();app.update_selection=Mock();app.render=Mock();app.sync_audio=Mock()
+        app.select(2)
+        self.assertEqual(app.selected,2)
+        self.assertFalse(app.single)
+        app.render.assert_not_called()
+        app.update_selection.assert_called_once()
+        app.toggle_single()
+        self.assertTrue(app.single)
+        app.select(3)
+        self.assertEqual(app.selected,3)
+        self.assertTrue(app.single)
+        app.toggle_single()
+        self.assertFalse(app.single)
+        app.select(99)
+        self.assertEqual(app.selected,3)
+    def test_control_failure_response(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(200);self.end_headers()
+                self.wfile.write(b'{"success":false,"error":"Camera rejected command"}')
+            def log_message(self,*args):pass
+        server=HTTPServer(("127.0.0.1",0),Handler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        try:
+            with self.assertRaisesRegex(RuntimeError,"Camera rejected"):
+                cctv.api_post(server.server_port,self.cam,"light/on")
+        finally:server.shutdown();server.server_close();thread.join()
+    def test_background_cleanup_detaches_and_terminates_before_player(self):
+        runner=cctv.CameraRunner.__new__(cctv.CameraRunner)
+        runner.cleanup=None;runner.proc=Mock();runner.proc.poll.return_value=None
+        runner.p=1;runner.media=2;runner.vlc=Mock();runner.log=Mock()
+        events=[]
+        proc=runner.proc;vlc=runner.vlc
+        proc.terminate.side_effect=lambda:events.append("terminate")
+        vlc.close_player.side_effect=lambda *args:events.append("player")
+        runner.stop()
+        self.assertIsNone(runner.proc);self.assertIsNone(runner.p)
+        runner.cleanup.join(2)
+        self.assertFalse(runner.stopping())
+        self.assertEqual(events,["terminate","player"])
+        vlc.close_player.assert_called_once_with(1,2)
 if __name__=="__main__":unittest.main()
