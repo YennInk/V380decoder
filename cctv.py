@@ -1,13 +1,14 @@
 """V380 CCTV Wall -- Windows, Python 3.10+, VLC 3.x (matching bitness)."""
 from __future__ import annotations
-import base64, ctypes as C, ctypes.wintypes as W, ipaddress, json, math, os
+import re, base64, ctypes as C, ctypes.wintypes as W, ipaddress, json, math, os
 from pathlib import Path
+from collections import deque
 import queue, socket, subprocess, sys, threading, time, urllib.parse, urllib.request, urllib.error
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP = "V380 CCTV Wall"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 BASE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "V380CCTV"
 CONFIG = BASE / "settings.json"
 BG, PANEL, TILE, BORDER = "#101419", "#1a2028", "#090d11", "#323d49"
@@ -200,11 +201,33 @@ def api_post(port, cam, action):
     with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=3) as response:
         return 200 <= response.status < 300
 
+def sanitize_decoder_line(line, cam):
+    """Keep useful decoder errors without exposing credentials or connection URLs."""
+    line = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", str(line)).strip()
+    if not line: return ""
+    # Connection URLs can contain unescaped @ and other punctuation in passwords.
+    # Suppress the entire line rather than trying to parse those URLs.
+    if "://" in line or re.search(r"\bauthorization\s*:", line, re.I):
+        return "[Connection information omitted]"
+    values = set()
+    for key in ("password", "username", "id", "ip"):
+        value = str(cam.get(key, ""))
+        if value:
+            values.update((value, urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value)))
+    values.add(base64.b64encode((cam.get("username","")+":"+cam.get("password","")).encode()).decode())
+    for value in sorted(values, key=len, reverse=True):
+        if value: line = line.replace(value, "[redacted]")
+    # Login tickets and token/key values are sensitive even if not in settings.
+    line = re.sub(r"(?i)\b(ticket|token|password|passwd|pwd|secret|sessionkey|authkey|key)\s*[:=]\s*[^\s,;]+",
+                  r"\1=[redacted]", line)
+    return line[:600]
+
 class CameraRunner:
     def __init__(self, owner, cam, i, parent):
         self.owner=owner; self.cam=cam; self.index=i; self.proc=None; self.p=None; self.media=None
         self.rtsp=0; self.http=0; self.since=0; self.next_attempt=0; self.failures=0
-        self.last_decoded=None; self.last_frame=0; self.state="Not configured"
+        self.last_decoded=None; self.last_frame=0; self.live_since=None; self.state="Not configured"
+        self.logs=deque(maxlen=100);self.log_lock=threading.Lock()
         self.box=tk.Frame(parent,bg=BORDER,highlightthickness=1,highlightbackground=BORDER)
         self.bar=tk.Frame(self.box,bg=PANEL); self.bar.pack(side="top",fill="x")
         self.name=tk.Label(self.bar,text=f"{i+1:02d}   {cam['name']}",bg=PANEL,fg=FG,font=("Segoe UI",11,"bold"),anchor="w")
@@ -217,8 +240,21 @@ class CameraRunner:
         self.name.bind("<Button-1>",lambda e:owner.select(i,False))
         self.name.bind("<Double-Button-1>",lambda e:owner.select(i,True))
         self.enabled=configured(cam)
+    def log(self, text):
+        clean=sanitize_decoder_line(text,self.cam)
+        if clean:
+            with self.log_lock:self.logs.append(time.strftime("%H:%M:%S")+"  "+clean)
+    def read_output(self,proc):
+        try:
+            for line in proc.stdout:self.log(line)
+        except (OSError,ValueError):pass
+        finally:
+            if proc.stdout:proc.stdout.close()
+    def diagnostics(self):
+        with self.log_lock: return "\n".join(self.logs) or "No decoder logs yet."
     def status(self,s):
         if self.state==s:return
+        self.log(s)
         self.state=s
         self.label.configure(text=s,fg=GOOD if s=="Live" else WARN if "retry" in s.lower() or "offline" in s.lower() else MUTED)
         if not self.p:
@@ -235,9 +271,11 @@ class CameraRunner:
                 except subprocess.TimeoutExpired:self.proc.kill()
             self.proc=None
     def retry(self, reason):
-        self.stop(); self.failures=min(self.failures+1,6)
-        self.next_attempt=time.monotonic()+min(30,2**self.failures)
-        self.status(reason+" / retry")
+        self.log(reason)
+        self.stop(); self.failures=min(self.failures+1,6);self.live_since=None
+        delay=min(30,2**self.failures)
+        self.next_attempt=time.monotonic()+delay
+        self.status(reason+f" / retry {delay}s")
     def tick(self, now):
         if not self.enabled:return
         if not self.owner.ready:
@@ -248,13 +286,16 @@ class CameraRunner:
                 self.rtsp,self.http=available_ports(2)
                 self.proc=subprocess.Popen(command(self.owner.data["decoder"],self.cam,self.rtsp,self.http),
                     cwd=str(Path(self.owner.data["decoder"]).parent),stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
-                self.since=now; self.last_decoded=None; self.last_frame=now
+                    stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+                threading.Thread(target=self.read_output,args=(self.proc,),daemon=True).start()
+                self.since=now; self.last_decoded=None; self.last_frame=now;self.live_since=None
                 self.status("Connecting")
-            except Exception:
-                self.retry("Could not start decoder")
+            except Exception as exc:
+                self.log(type(exc).__name__+": "+str(exc));self.retry("Could not start decoder")
             return
-        if self.proc.poll() is not None:self.retry("Decoder exited"); return
+        if self.proc.poll() is not None:
+            self.retry(f"Decoder exited ({self.proc.returncode})"); return
         if not self.p:
             if listening(self.rtsp):
                 try:
@@ -262,14 +303,16 @@ class CameraRunner:
                     self.p,self.media=self.owner.vlc.make_player(self.video.winfo_id(),self.cam,self.rtsp)
                     self.since=now; self.last_frame=now
                     self.status("Buffering"); self.owner.sync_audio()
-                except Exception:self.retry("Playback error")
+                except Exception as exc:
+                    self.log(type(exc).__name__+": "+str(exc));self.retry("Playback error")
             elif now-self.since>25:self.retry("Camera offline")
             return
         state=self.owner.vlc.lib.libvlc_media_player_get_state(self.p)
         if state==3:
             self.status("Live")
             self.since=now
-            if now-self.last_frame<10: self.failures=0
+            if self.live_since is None:self.live_since=now
+            if now-self.live_since>=30 and now-self.last_frame<10:self.failures=0
             stats=VLCStats()
             if self.owner.vlc.lib.libvlc_media_get_stats(self.media,C.byref(stats)):
                 if self.last_decoded is None or stats.decoded_video!=self.last_decoded:
@@ -277,7 +320,8 @@ class CameraRunner:
                 elif now-self.last_frame>30:self.retry("Stream stalled")
         elif state in (5,6,7) or now-self.since>30:
             self.retry("Stream unavailable")
-        else:self.status("Buffering")
+        else:
+            self.live_since=None;self.status("Buffering")
     def set_audio(self,on):
         if self.p:
             self.owner.vlc.lib.libvlc_audio_set_mute(self.p,0 if on else 1)
@@ -363,7 +407,9 @@ class App:
         self.feedback=tk.Label(self.side,text="",bg=PANEL,fg=WARN,font=("Segoe UI",9),wraplength=210,justify="left",anchor="w")
         self.feedback.pack(fill="x",padx=12,pady=4)
         bottom=tk.Frame(self.side,bg=PANEL);bottom.pack(side="bottom",fill="x",padx=12,pady=12)
-        self.button(bottom,"Camera settings",self.settings).pack(fill="x",pady=3)
+        tools_row=tk.Frame(bottom,bg=PANEL);tools_row.pack(fill="x",pady=3)
+        self.button(tools_row,"Settings",self.settings,padx=4).pack(side="left",fill="x",expand=True,padx=(0,2))
+        self.button(tools_row,"Diagnostics",self.show_diagnostics,padx=4).pack(side="left",fill="x",expand=True,padx=(2,0))
         self.button(bottom,"Windows mode",self.toggle,bg=ACCENT).pack(fill="x",pady=3)
         self.button(bottom,"Exit",self.quit,bg=PANEL,fg=MUTED,pady=3).pack(fill="x")
         self.hotkey_label=tk.Label(bottom,text=HOTKEY+"   ·   Toggle",bg=PANEL,fg=MUTED,font=("Segoe UI",9))
@@ -432,6 +478,31 @@ class App:
         self.audio_btn.configure(text="Audio: on" if self.audio else "Audio: muted",bg=ACCENT if self.audio else "#303a46")
     def audio_toggle(self):
         self.audio=not self.audio;self.sync_audio()
+    def show_diagnostics(self):
+        if not self.runners:return
+        if self.dialog and self.dialog.winfo_exists():self.dialog.lift();return
+        runner=self.runners[self.selected]
+        w=tk.Toplevel(self.root);self.dialog=w
+        w.title("Camera diagnostics");w.geometry("840x480");w.configure(bg=PANEL);w.transient(self.root);w.grab_set()
+        tk.Label(w,text=f"Camera {runner.index+1} | Decoder diagnostics",bg=PANEL,fg=FG,
+                 font=("Segoe UI",13,"bold")).pack(anchor="w",padx=12,pady=(12,4))
+        tk.Label(w,text="Connection URLs and credentials are filtered. Review before sharing.",bg=PANEL,fg=MUTED).pack(anchor="w",padx=12)
+        box=tk.Text(w,bg=BG,fg=FG,font=("Consolas",10),wrap="word",state="disabled")
+        box.pack(fill="both",expand=True,padx=12,pady=8)
+        def refresh():
+            if not w.winfo_exists():return
+            content=runner.diagnostics()
+            box.configure(state="normal");box.delete("1.0","end");box.insert("1.0",content)
+            box.configure(state="disabled");box.see("end")
+            w.after(1500,refresh)
+        def close():
+            w.destroy();self.dialog=None
+        def copy():
+            w.clipboard_clear();w.clipboard_append(runner.diagnostics());w.update()
+        bar=tk.Frame(w,bg=PANEL);bar.pack(fill="x",padx=12,pady=(0,12))
+        self.button(bar,"Copy diagnostics",copy,bg=ACCENT).pack(side="left")
+        self.button(bar,"Close",close).pack(side="right")
+        w.protocol("WM_DELETE_WINDOW",close);refresh()
     def control(self, action):
         if not self.runners:return
         r=self.runners[self.selected]
