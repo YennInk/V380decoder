@@ -8,12 +8,15 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP = "V380 CCTV Wall"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 BASE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "V380CCTV"
 CONFIG = BASE / "settings.json"
 BG, PANEL, TILE, BORDER = "#101419", "#1a2028", "#090d11", "#323d49"
 FG, MUTED, ACCENT, GOOD, WARN = "#e9eef4", "#a2afbf", "#308779", "#61c9a7", "#e5b475"
 HOTKEY = "F9"
+SIREN_SECONDS = 5
+SIREN_ON = f"siren/on?seconds={SIREN_SECONDS}"
+SIREN_OFF = "siren/off"
 STOP_EVENT = "Local\\V380CCTVWallStop"
 
 def blank(i):
@@ -194,6 +197,24 @@ def listening(port):
         with socket.create_connection(("127.0.0.1",port),timeout=.12): return True
     except OSError:return False
 
+def control_label(action):
+    if action==SIREN_ON:return f"Siren {SIREN_SECONDS}s"
+    if action==SIREN_OFF:return "Siren stop"
+    return action.replace("/"," ").title()
+
+def control_error(action, code):
+    label=control_label(action)
+    if code in (404,405,501) and action.startswith("siren/"):
+        return f"{label}: decoder has no siren API (HTTP {code})"
+    if code==503:
+        return f"{label}: stream unavailable (HTTP 503)"
+    if code in (401,403):
+        return f"{label}: API authentication rejected (HTTP {code})"
+    return f"{label}: HTTP {code}"
+
+def bounded_volume(value):
+    return max(0,min(100,int(float(value))))
+
 def api_post(port, cam, action):
     auth=base64.b64encode((cam["username"]+":"+cam["password"]).encode()).decode()
     req=urllib.request.Request(f"http://127.0.0.1:{port}/api/{action}",data=b"",method="POST",
@@ -238,6 +259,7 @@ class CameraRunner:
         self.cleanup=None; self.vlc=owner.vlc
         self.last_decoded=None; self.last_frame=0; self.live_since=None; self.state="Not configured"
         self.logs=deque(maxlen=100);self.log_lock=threading.Lock()
+        self.control_queue=queue.Queue(maxsize=3);self.control_worker=None;self.control_closed=False
         self.box=tk.Frame(parent,bg=BORDER,highlightthickness=1,highlightbackground=BORDER)
         self.bar=tk.Frame(self.box,bg=PANEL); self.bar.pack(side="top",fill="x")
         self.name=tk.Label(self.bar,text=f"{i+1:02d}   {cam['name']}",bg=PANEL,fg=FG,font=("Segoe UI",11,"bold"),anchor="w")
@@ -348,9 +370,54 @@ class CameraRunner:
             self.retry("Stream unavailable")
         else:
             self.live_since=None;self.status("Buffering")
-    def set_audio(self,on):
+    def enqueue_control(self, action, generation, seq):
+        if self.control_closed:return False
+        if action==SIREN_OFF:
+            # Stop has priority over commands waiting to be sent. An already
+            # active request completes first so a late On can't undo Stop.
+            while True:
+                try:self.control_queue.get_nowait()
+                except queue.Empty:break
+        try:self.control_queue.put_nowait((action,generation,seq,self.proc,self.http))
+        except queue.Full:return False
+        if self.control_worker is None:
+            self.control_worker=threading.Thread(target=self._run_controls,daemon=True)
+            self.control_worker.start()
+        return True
+    def close_controls(self):
+        self.control_closed=True
+        while True:
+            try:self.control_queue.get_nowait()
+            except queue.Empty:break
+        self.control_queue.put_nowait(None)
+    def _run_controls(self):
+        while True:
+            item=self.control_queue.get()
+            if item is None:return
+            action,gen,seq,proc,port=item
+            label=control_label(action);ok=False
+            if (self.control_closed or self.owner.closing or self.owner.applying or
+                self.owner.generation!=gen or proc is None or
+                proc is not self.proc or port!=self.http or proc.poll() is not None or
+                (self.state!="Live" and action!=SIREN_OFF)):
+                result=f"{label}: connection changed; retry"
+            else:
+                try:
+                    api_post(port,self.cam,action)
+                    # The decoder may acknowledge HTTP even if a camera ignores
+                    # the hardware command. Do not label its physical state.
+                    result=f"{label}: sent; verify on camera";ok=True
+                except urllib.error.HTTPError as e:
+                    result=control_error(action,e.code)
+                except Exception as e:
+                    result=f"{label}: "+(sanitize_decoder_line(str(e),self.cam) or type(e).__name__)
+            self.log("Control: "+result)
+            self.owner.events.put(("control",(gen,self.index,seq,result,ok)))
+    def set_audio(self,on,volume=65):
         if self.p:
-            self.owner.vlc.lib.libvlc_audio_set_mute(self.p,0 if on else 1)
+            if on:
+                self.vlc.lib.libvlc_audio_set_volume(self.p,bounded_volume(volume))
+            self.vlc.lib.libvlc_audio_set_mute(self.p,0 if on else 1)
 
 class Hotkey(threading.Thread):
     def __init__(self, events):
@@ -374,7 +441,7 @@ class App:
     def __init__(self,root,stop_event=None):
         self.stop_event=stop_event; self.applying=False; self.control_seq=0
         self.root=root; self.events=queue.Queue(); self.hidden=False; self.hotkey_ok=False
-        self.selected=0; self.single=False; self.audio=False; self.runners=[]; self.vlc=None
+        self.selected=0; self.single=False; self.audio=False; self.volume=65; self.runners=[]; self.vlc=None
         self.dialog=None; self.ready=False; self.generation=0; self.closing=False
         self.root.title(APP); self.root.configure(bg=BG); self.root.protocol("WM_DELETE_WINDOW",self.quit)
         self.root.geometry("1100x700"); self.root.attributes("-fullscreen",True)
@@ -400,7 +467,7 @@ class App:
                   font=("Segoe UI",10,"bold"),bd=0,padx=10,pady=8,cursor="hand2",relief="flat")
         opts.update(kw);return tk.Button(parent,**opts)
     def heading(self,parent,text):
-        tk.Label(parent,text=text,bg=PANEL,fg=MUTED,font=("Segoe UI",10,"bold"),anchor="w").pack(fill="x",padx=12,pady=(10,5))
+        tk.Label(parent,text=text,bg=PANEL,fg=MUTED,font=("Segoe UI",10,"bold"),anchor="w").pack(fill="x",padx=12,pady=(6,2))
     def build(self):
         header=tk.Frame(self.root,bg=PANEL);header.pack(fill="x",side="top")
         tk.Label(header,text=f"CCTV WALL  v{VERSION}",bg=PANEL,fg=FG,font=("Segoe UI",15,"bold")).pack(side="left",padx=15,pady=10)
@@ -416,6 +483,9 @@ class App:
         self.area=tk.Frame(body,bg=BG);self.area.pack(side="left",fill="both",expand=True,padx=5,pady=5)
         # Reserve bottom space first: these controls stay visible on shorter monitors.
         bottom=tk.Frame(self.side,bg=PANEL);bottom.pack(side="bottom",fill="x",padx=10,pady=(3,8))
+        self.feedback=tk.Label(bottom,text="",bg=PANEL,fg=WARN,font=("Segoe UI",9),wraplength=225,
+                               justify="left",anchor="w",height=2)
+        self.feedback.pack(fill="x",pady=(1,3))
         tools_row=tk.Frame(bottom,bg=PANEL);tools_row.pack(fill="x",pady=2)
         self.button(tools_row,"Settings",self.settings,padx=4,pady=5).pack(side="left",fill="x",expand=True,padx=(0,2))
         self.button(tools_row,"Diagnostics",self.show_diagnostics,padx=4,pady=5).pack(side="left",fill="x",expand=True,padx=(2,0))
@@ -428,28 +498,66 @@ class App:
         self.selected_label.pack(fill="x",padx=12,pady=(4,0))
         self.grid_btn=self.button(self.side,"Single camera  [F11]",self.toggle_single,pady=6)
         self.grid_btn.pack(fill="x",padx=12,pady=(5,2))
-        self.heading(self.side,"ROTATION")
-        d=tk.Frame(self.side,bg=PANEL);d.pack(padx=12,pady=(0,3),fill="x")
+        # Keep selection, feedback and hotkeys outside the scrolling controls.
+        # Even on a short monitor every control remains reachable.
+        control_host=tk.Frame(self.side,bg=PANEL);control_host.pack(fill="both",expand=True)
+        control_canvas=tk.Canvas(control_host,bg=PANEL,highlightthickness=0,bd=0)
+        control_scroll=ttk.Scrollbar(control_host,orient="vertical",command=control_canvas.yview)
+        control_canvas.configure(yscrollcommand=control_scroll.set)
+        control_scroll.pack(side="right",fill="y")
+        control_canvas.pack(side="left",fill="both",expand=True)
+        control_panel=tk.Frame(control_canvas,bg=PANEL)
+        control_window=control_canvas.create_window((0,0),window=control_panel,anchor="nw")
+        control_panel.bind("<Configure>",lambda e:control_canvas.configure(scrollregion=control_canvas.bbox("all")))
+        control_canvas.bind("<Configure>",lambda e:control_canvas.itemconfigure(control_window,width=e.width))
+        def scroll_controls(event):
+            widget=event.widget
+            while widget is not None:
+                if widget is control_host:
+                    if event.delta:control_canvas.yview_scroll(-int(event.delta/120) or (-1 if event.delta>0 else 1),"units")
+                    return "break"
+                widget=getattr(widget,"master",None)
+        self.root.bind("<MouseWheel>",scroll_controls,add="+")
+        self.heading(control_panel,"ROTATION")
+        d=tk.Frame(control_panel,bg=PANEL);d.pack(padx=12,pady=(0,3),fill="x")
         for j in range(3):d.grid_columnconfigure(j,weight=1,uniform="d")
         self.controls=[];self.action_buttons={}
         for title,direction,r,c in [("↑","up",0,1),("←","left",1,0),("→","right",1,2),("↓","down",2,1)]:
-            b=self.button(d,title,lambda direction=direction:self.control("ptz/"+direction),font=("Segoe UI",15,"bold"),pady=3)
+            b=self.button(d,title,lambda direction=direction:self.control("ptz/"+direction),font=("Segoe UI",14,"bold"),pady=2)
             b.grid(row=r,column=c,sticky="ew",padx=2,pady=2);self.controls.append(b);self.action_buttons["ptz/"+direction]=b
         tk.Label(d,text="PTZ",bg=PANEL,fg=MUTED,font=("Segoe UI",9)).grid(row=1,column=1)
-        self.heading(self.side,"LIGHT")
-        light=tk.Frame(self.side,bg=PANEL);light.pack(fill="x",padx=12)
+        self.heading(control_panel,"SPOTLIGHT")
+        light=tk.Frame(control_panel,bg=PANEL);light.pack(fill="x",padx=12)
         for txt,mode in [("On","on"),("Off","off"),("Auto","auto")]:
             b=self.button(light,txt,lambda mode=mode:self.control("light/"+mode),padx=4,pady=7)
             b.pack(side="left",fill="x",expand=True,padx=2);self.controls.append(b);self.action_buttons["light/"+mode]=b
-        self.heading(self.side,"SPEAKER")
-        self.audio_btn=self.button(self.side,"Audio: muted",self.audio_toggle)
+        self.heading(control_panel,"NIGHT VISION")
+        image=tk.Frame(control_panel,bg=PANEL);image.pack(fill="x",padx=12)
+        for txt,mode in [("Color","color"),("B&W","bw"),("Auto","auto")]:
+            action="image/"+mode
+            b=self.button(image,txt,lambda action=action:self.control(action),padx=3,pady=4)
+            b.pack(side="left",fill="x",expand=True,padx=2);self.controls.append(b);self.action_buttons[action]=b
+        self.heading(control_panel,"SIREN")
+        siren=tk.Frame(control_panel,bg=PANEL);siren.pack(fill="x",padx=12)
+        for txt,action,color in [(f"Sound {SIREN_SECONDS}s",SIREN_ON,"#8b3d45"),("Stop",SIREN_OFF,"#303a46")]:
+            b=self.button(siren,txt,lambda action=action:self.control(action),bg=color,padx=4,pady=5)
+            b.pack(side="left",fill="x",expand=True,padx=2);self.controls.append(b);self.action_buttons[action]=b
+        self.heading(control_panel,"LIVE AUDIO")
+        self.audio_btn=self.button(control_panel,"Audio: muted",self.audio_toggle,pady=5)
         self.audio_btn.pack(fill="x",padx=12,pady=2)
-        self.feedback=tk.Label(self.side,text="",bg=PANEL,fg=WARN,font=("Segoe UI",9),wraplength=210,justify="left",anchor="w")
-        self.feedback.pack(fill="x",padx=12,pady=4)
+        volume_row=tk.Frame(control_panel,bg=PANEL);volume_row.pack(fill="x",padx=12)
+        self.volume_label=tk.Label(volume_row,text=f"{self.volume}%",width=4,bg=PANEL,fg=FG,font=("Segoe UI",9,"bold"))
+        self.volume_label.pack(side="right")
+        self.volume_var=tk.IntVar(value=self.volume)
+        self.volume_slider=tk.Scale(volume_row,from_=0,to=100,orient="horizontal",variable=self.volume_var,
+                                    command=self.change_volume,showvalue=False,highlightthickness=0,
+                                    bg=PANEL,fg=FG,troughcolor="#303a46",activebackground=ACCENT,
+                                    bd=0,sliderlength=15,width=10,resolution=1)
+        self.volume_slider.pack(side="left",fill="x",expand=True)
     def apply(self,data):
         if self.closing:return
         self.generation+=1;self.applying=True
-        for r in self.runners:r.stop()
+        for r in self.runners:r.close_controls();r.stop()
         self._finish_apply(data)
     def _finish_apply(self,data):
         if self.closing:return
@@ -525,8 +633,17 @@ class App:
         if not self.runners or self.closing or self.applying:return
         self.single=not self.single;self.render()
     def sync_audio(self):
-        for i,r in enumerate(self.runners):r.set_audio(self.audio and not self.hidden and i==self.selected)
+        # Silence the other players before unmuting a newly selected camera.
+        for i,r in enumerate(self.runners):
+            if i!=self.selected:r.set_audio(False,self.volume)
+        if self.runners and 0<=self.selected<len(self.runners):
+            self.runners[self.selected].set_audio(self.audio and not self.hidden,self.volume)
         self.audio_btn.configure(text="Audio: on" if self.audio else "Audio: muted",bg=ACCENT if self.audio else "#303a46")
+    def change_volume(self,value):
+        if self.closing:return
+        self.volume=bounded_volume(value)
+        self.volume_label.configure(text=f"{self.volume}%")
+        self.sync_audio()
     def audio_toggle(self):
         if self.closing or self.applying:return
         self.control_seq+=1
@@ -559,25 +676,19 @@ class App:
         w.protocol("WM_DELETE_WINDOW",close);refresh()
     def control(self, action):
         if not self.runners or self.applying or self.closing:return
-        r=self.runners[self.selected]; label=action.replace("/"," ").title()
+        r=self.runners[self.selected];label=control_label(action)
         button=self.action_buttons[action]
+        normal="#8b3d45" if action==SIREN_ON else "#303a46"
         button.configure(bg=ACCENT,relief="sunken")
-        self.root.after(220,lambda:button.configure(bg="#303a46",relief="flat"))
+        self.root.after(220,lambda:button.configure(bg=normal,relief="flat"))
         self.control_seq+=1;seq=self.control_seq
         if not r.proc or r.proc.poll() is not None:
             self.feedback.configure(text=f"Camera {r.index+1} is not connected.",fg=WARN);return
+        if r.state!="Live" and action!=SIREN_OFF:
+            self.feedback.configure(text=f"Camera {r.index+1}: wait for live video",fg=WARN);return
         self.feedback.configure(text=f"Camera {r.index+1}: sending {label}…",fg=FG)
-        generation=self.generation;index=self.selected;port=r.http
-        def call():
-            try:
-                api_post(port,r.cam,action); result=f"{label}: accepted by decoder";ok=True
-            except urllib.error.HTTPError as e:
-                result=f"{label}: HTTP {e.code}";ok=False
-            except Exception as e:
-                result=f"{label}: "+(sanitize_decoder_line(str(e),r.cam) or type(e).__name__);ok=False
-            r.log("Control: "+result)
-            self.events.put(("control",(generation,index,seq,result,ok)))
-        threading.Thread(target=call,daemon=True).start()
+        if not r.enqueue_control(action,self.generation,seq):
+            self.feedback.configure(text="Control queue busy; try again",fg=WARN)
     def tick(self):
         if self.closing:return
         now=time.monotonic()
@@ -716,7 +827,7 @@ class App:
         self.closing=True;self.hotkey.close()
         if self.dialog and self.dialog.winfo_exists():self.dialog.destroy()
         self.root.withdraw()
-        for r in self.runners:r.stop()
+        for r in self.runners:r.close_controls();r.stop()
         self._finish_quit()
     def _finish_quit(self):
         if any(r.stopping() for r in self.runners):
