@@ -36,9 +36,15 @@ Assign DHCP reservations in your router for the cameras if possible, so they ret
 
 Each decoder receives its own dynamically allocated RTSP/API port. The dashboard retries crashed processes, playback errors and detected frame stalls. During initial setup, try one camera before filling all four slots.
 
+## Troubleshooting: connecting, live, then decoder exited/retry
+
+Select the affected camera, click **Diagnostics**, wait for the next failure, then click **Copy diagnostics**. Review the output and share the error lines (not private credentials). This shows the decoder's exit code and recent error messages. The retry delay increases for repeated short-lived connections, up to 30 seconds.
+
+Check that the camera's IP and ID are unique and current. Try viewing this camera alone; temporarily close other apps viewing that same camera. If the native decoder also exits when run manually with identical credentials, the issue may be in the camera/network or decoder rather than this viewer.
+
 ## Privacy and security
 
-Camera passwords are encrypted in %LOCALAPPDATA%\V380CCTV\settings.json using Windows DPAPI with the current user's key. Never commit that file, decoder logs, device IDs, camera IPs, footage, or private screenshots to GitHub. The decoder accepts credentials on its command line; local users with the necessary process-inspection permissions may still see them. Its console output is suppressed to avoid logging credential-bearing URLs.
+Camera passwords are encrypted in %LOCALAPPDATA%\V380CCTV\settings.json using Windows DPAPI with the current user's key. Never commit that file, decoder logs, device IDs, camera IPs, footage, or private screenshots to GitHub. The decoder accepts credentials on its command line; local users with the necessary process-inspection permissions may still see them. Its console window is hidden. Recent decoder messages are retained in memory with credentials, connection URLs and login tickets filtered; review diagnostics before sharing. No raw decoder log is written to disk.
 
 The dashboard connects to the decoder using loopback and enables decoder authentication. The decoder itself may listen on network interfaces, depending on its version. Do not forward its ports on your router; do not allow unsolicited inbound access in Windows Firewall. Only use the software with cameras you own or are authorized to access.
 
