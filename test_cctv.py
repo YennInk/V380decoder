@@ -14,7 +14,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(cctv.layout(9),(3,3))
         self.assertEqual(cctv.layout(5),(3,2))
     def test_validate(self):
-        self.assertEqual(cctv.validate(self.cam),self.cam)
+        self.assertEqual(cctv.validate(self.cam),dict(self.cam,source="lan"))
         with self.assertRaises(ValueError):cctv.validate(dict(self.cam,ip="bad"))
         with self.assertRaises(ValueError):cctv.validate(dict(self.cam,id="bad"))
         with self.assertRaises(ValueError):cctv.validate(dict(self.cam,username=""))
@@ -47,7 +47,8 @@ class Tests(unittest.TestCase):
             raw=cctv.CONFIG.read_text()
             self.assertNotIn(self.cam["password"],raw)
             self.assertNotIn('"password":',raw)
-            self.assertEqual(cctv.load_config(),data)
+            expected=dict(data,cameras=[dict(self.cam,source="lan"),*data["cameras"][1:]])
+            self.assertEqual(cctv.load_config(),expected)
     def test_api_auth(self):
         received=[]
         class Handler(BaseHTTPRequestHandler):
@@ -178,7 +179,7 @@ class Tests(unittest.TestCase):
         self.assertIn("connection changed",r.owner.events.get_nowait()[1][3])
     def test_playback_waits_for_decoder_stream(self):
         r=cctv.CameraRunner.__new__(cctv.CameraRunner)
-        r.decoder_started=100;r.stream_ready_at=0
+        r.decoder_started=100;r.stream_ready_at=0;r.cam=self.cam
         self.assertFalse(r.playback_ready(109))
         self.assertTrue(r.playback_ready(115))  # compatibility fallback for older logs
         r.stream_ready_at=107
@@ -209,4 +210,59 @@ class Tests(unittest.TestCase):
                 post.assert_called_once_with(r.http,self.cam,cctv.SIREN_ON)
             finally:
                 r.close_controls();r.control_worker.join(2)
+    def test_cloud_uses_credentials_without_ip(self):
+        remote=dict(self.cam,source="cloud",ip="")
+        self.assertTrue(cctv.configured(remote))
+        self.assertEqual(cctv.validate(remote),remote)
+        cmd=cctv.command("C:/V380Decoder.exe",remote,18554,18080)
+        self.assertEqual(cmd[cmd.index("--source")+1],"cloud")
+        self.assertNotIn("--ip",cmd);self.assertNotIn("--port",cmd)
+        self.assertIn("--secure",cmd);self.assertIn("--enable-api",cmd)
+        for field in ("--id","--username","--password"):
+            self.assertEqual(cmd[cmd.index(field)+1],remote[field[2:]])
+        self.assertEqual(cctv.stream_uri(remote,18554),cctv.stream_uri(self.cam,18554))
+    def test_lan_default_and_validation(self):
+        old=self.cam
+        self.assertEqual(cctv.connection_source(old),"lan")
+        self.assertTrue(cctv.configured(old))
+        cmd=cctv.command("decoder",old,18554,18080)
+        self.assertEqual(cmd[cmd.index("--source")+1],"lan")
+        self.assertEqual(cmd[cmd.index("--ip")+1],old["ip"])
+        with self.assertRaises(ValueError):cctv.validate(dict(old,ip=""))
+        with self.assertRaises(ValueError):cctv.validate(dict(old,source="other"))
+        with self.assertRaises(ValueError):cctv.validate(dict(old,source="cloud",password=""))
+        with self.assertRaises(ValueError):cctv.validate(dict(old,source="cloud",id=""))
+        self.assertFalse(cctv.configured(dict(cctv.blank(4),source="cloud")))
+    def test_mixed_modes_can_share_remembered_ip_but_not_device_id(self):
+        lan=dict(self.cam,source="lan")
+        cloud=dict(self.cam,id="87654321",source="cloud")
+        second_cloud=dict(self.cam,id="88654321",ip="",source="cloud")
+        self.assertEqual(cctv.validate_cameras([lan,cloud,second_cloud]),[lan,cloud,second_cloud])
+        with self.assertRaisesRegex(ValueError,"Device ID"):
+            cctv.validate_cameras([lan,dict(cloud,id=lan["id"])])
+        with self.assertRaisesRegex(ValueError,"local IP"):
+            cctv.validate_cameras([lan,dict(cloud,source="lan")])
+        self.assertNotIn("--ip",cctv.command("decoder",cloud,1,2))
+    def test_cloud_config_roundtrip_and_legacy_defaults(self):
+        def mockcrypt(data,decrypt=False):return data[::-1]
+        with tempfile.TemporaryDirectory() as d, patch.object(cctv,"CONFIG",Path(d)/"settings.json"), patch.object(cctv,"BASE",Path(d)), patch.object(cctv,"crypt",side_effect=mockcrypt):
+            data=cctv.fresh()
+            data["cameras"][0]=dict(self.cam,source="cloud",ip="")
+            data["cameras"][1]=dict(self.cam,id="87654321")
+            cctv.save_config(data)
+            raw=cctv.CONFIG.read_text()
+            self.assertNotIn(self.cam["password"],raw)
+            loaded=cctv.load_config()
+            self.assertEqual(loaded["cameras"][0],data["cameras"][0])
+            self.assertEqual(loaded["cameras"][1],dict(data["cameras"][1],source="lan"))
+            self.assertEqual(loaded["cameras"][2]["source"],"lan")
+    def test_cloud_connection_waits_longer(self):
+        r=cctv.CameraRunner.__new__(cctv.CameraRunner)
+        r.cam=dict(self.cam,source="cloud");r.decoder_started=100;r.stream_ready_at=0
+        self.assertFalse(r.playback_ready(115))
+        self.assertTrue(r.playback_ready(140))
+        r.stream_ready_at=120
+        self.assertFalse(r.playback_ready(121))
+        self.assertTrue(r.playback_ready(122))
+        self.assertGreater(cctv.connection_waits(r.cam)[1],cctv.connection_waits(self.cam)[1])
 if __name__=="__main__":unittest.main()
