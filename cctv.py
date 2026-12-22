@@ -1,0 +1,598 @@
+"""V380 CCTV Wall -- Windows, Python 3.10+, VLC 3.x (matching bitness)."""
+from __future__ import annotations
+import base64, ctypes as C, ctypes.wintypes as W, ipaddress, json, math, os
+from pathlib import Path
+import queue, socket, subprocess, sys, threading, time, urllib.parse, urllib.request, urllib.error
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+APP = "V380 CCTV Wall"
+VERSION = "1.0.0"
+BASE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "V380CCTV"
+CONFIG = BASE / "settings.json"
+BG, PANEL, TILE, BORDER = "#101419", "#1a2028", "#090d11", "#323d49"
+FG, MUTED, ACCENT, GOOD, WARN = "#e9eef4", "#a2afbf", "#308779", "#61c9a7", "#e5b475"
+HOTKEY = "Ctrl+Alt+C"
+
+def blank(i):
+    return dict(name=f"Camera {i}", id="", ip="", username="admin", password="")
+
+def fresh():
+    return dict(decoder="", vlc="", startup=True, cameras=[blank(i) for i in range(1, 5)])
+
+def configured(cam):
+    return bool(cam.get("id") and cam.get("ip") and cam.get("username"))
+
+def validate(cam):
+    cam = {k:str(cam.get(k,"")).strip() if k != "password" else str(cam.get(k,""))
+           for k in ("name","id","ip","username","password")}
+    if not cam["name"]: raise ValueError("A camera name is required.")
+    if not cam["id"] and not cam["ip"]: return cam
+    if not cam["id"].isdigit(): raise ValueError(f"{cam['name']}: enter the numeric Device ID.")
+    try: ipaddress.IPv4Address(cam["ip"])
+    except ValueError: raise ValueError(f"{cam['name']}: enter its local IPv4 address.") from None
+    if not cam["username"]: raise ValueError(f"{cam['name']}: enter the device username.")
+    return cam
+
+def command(exe, cam, rtsp, http):
+    return [str(exe), "--id", cam["id"], "--username", cam["username"], "--password", cam["password"],
+            "--ip", cam["ip"], "--port", "8800", "--source", "lan", "--output", "rtsp",
+            "--rtsp-port", str(rtsp), "--http-port", str(http), "--enable-api", "--secure"]
+
+def stream_uri(cam, port):
+    user = urllib.parse.quote(cam["username"], safe="")
+    pwd = urllib.parse.quote(cam["password"], safe="")
+    return f"rtsp://{user}:{pwd}@127.0.0.1:{port}/live"
+
+def layout(n):
+    cols = max(1, math.ceil(math.sqrt(n)))
+    return cols, max(1, math.ceil(n / cols))
+
+class DATA_BLOB(C.Structure):
+    _fields_ = [("cbData", W.DWORD), ("pbData", C.POINTER(C.c_ubyte))]
+
+def crypt(value: bytes, decrypt=False):
+    # DPAPI: current Windows user, no plaintext password on disk.
+    src = (C.c_ubyte * max(1,len(value)))()
+    if value: C.memmove(src, value, len(value))
+    inp = DATA_BLOB(len(value), C.cast(src, C.POINTER(C.c_ubyte)))
+    out = DATA_BLOB()
+    api = C.windll.crypt32
+    if decrypt:
+        ok = api.CryptUnprotectData(C.byref(inp),None,None,None,None,1,C.byref(out))
+    else:
+        ok = api.CryptProtectData(C.byref(inp),None,None,None,None,1,C.byref(out))
+    if not ok: raise OSError("Windows credential protection failed.")
+    try: return C.string_at(out.pbData, out.cbData)
+    finally:
+        C.windll.kernel32.LocalFree.argtypes = [C.c_void_p]
+        C.windll.kernel32.LocalFree(C.cast(out.pbData,C.c_void_p))
+
+def load_config():
+    if not CONFIG.exists(): return fresh()
+    data=json.loads(CONFIG.read_text(encoding="utf-8"))
+    for cam in data["cameras"]:
+        blob=cam.pop("password_dpapi","")
+        cam["password"]=crypt(base64.b64decode(blob),True).decode("utf-8") if blob else ""
+    return data
+
+def save_config(data):
+    result = {k:v for k,v in data.items() if k!="cameras"}
+    result["cameras"]=[]
+    for c in data["cameras"]:
+        item = {k:v for k,v in c.items() if k!="password"}
+        item["password_dpapi"]=base64.b64encode(crypt(c["password"].encode())).decode() if c["password"] else ""
+        result["cameras"].append(item)
+    BASE.mkdir(parents=True,exist_ok=True)
+    tmp=CONFIG.with_suffix(".tmp")
+    tmp.write_text(json.dumps(result,indent=2),encoding="utf-8")
+    os.replace(tmp,CONFIG)
+
+def set_startup(on):
+    import winreg
+    keypath=r"Software\Microsoft\Windows\CurrentVersion\Run"
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,keypath,0,winreg.KEY_SET_VALUE) as key:
+        if on:
+            exe = Path(sys.executable)
+            w = exe.with_name("pythonw.exe")
+            if w.exists(): exe=w
+            cmd = subprocess.list2cmdline([str(exe),str(Path(__file__).resolve())])
+            winreg.SetValueEx(key,"V380CCTVWall",0,winreg.REG_SZ,cmd)
+        else:
+            try: winreg.DeleteValue(key,"V380CCTVWall")
+            except FileNotFoundError: pass
+
+def candidates():
+    bases = [os.environ.get("ProgramFiles"),os.environ.get("ProgramFiles(x86)"),os.environ.get("LOCALAPPDATA")]
+    return [Path(p)/"VideoLAN"/"VLC"/"libvlc.dll" for p in bases if p]
+
+def find_decoder():
+    for base in (Path(__file__).parent,Path.home()/"Downloads"):
+        if (base/"V380Decoder.exe").is_file(): return str(base/"V380Decoder.exe")
+        for path in base.glob("V380Decoder*/V380Decoder.exe"):
+            if path.is_file(): return str(path)
+    return ""
+
+class VLC:
+    def __init__(self, folder=""):
+        paths = [Path(folder)/"libvlc.dll"] if folder else candidates()
+        errors=[]
+        for path in paths:
+            if not path.is_file(): continue
+            try:
+                self.dll_dir=os.add_dll_directory(str(path.parent))
+                self.lib=C.CDLL(str(path))
+                self.folder=str(path.parent)
+                break
+            except OSError as e: errors.append(str(e))
+        else: raise RuntimeError("Install VLC 3.x 64-bit (match Python architecture), or select its installation directory.")
+        os.environ["VLC_PLUGIN_PATH"]=str(Path(self.folder)/"plugins")
+        P=C.c_void_p; I=C.c_int; S=C.c_char_p
+        funcs = {
+            "libvlc_new":(P,[I,C.POINTER(S)]),"libvlc_release":(None,[P]),
+            "libvlc_media_new_location":(P,[P,S]),"libvlc_media_release":(None,[P]),
+            "libvlc_media_add_option":(None,[P,S]),
+            "libvlc_media_player_new_from_media":(P,[P]),"libvlc_media_player_release":(None,[P]),
+            "libvlc_media_player_set_hwnd":(None,[P,P]),"libvlc_media_player_play":(I,[P]),
+            "libvlc_media_player_stop":(None,[P]),"libvlc_media_player_get_state":(I,[P]),
+            "libvlc_audio_set_mute":(None,[P,I]),"libvlc_audio_set_volume":(I,[P,I]),
+            "libvlc_video_set_mouse_input":(None,[P,C.c_uint]),"libvlc_video_set_key_input":(None,[P,C.c_uint]),
+            "libvlc_media_get_stats":(C.c_int,[P,C.c_void_p]),
+        }
+        for name,(ret,args) in funcs.items():
+            f=getattr(self.lib,name); f.restype=ret; f.argtypes=args
+        opts=[b"--no-video-title-show",b"--no-osd",b"--quiet",b"--network-caching=500",b"--rtsp-tcp"]
+        self.instance=self.lib.libvlc_new(len(opts),(S*len(opts))(*opts))
+        if not self.instance: raise RuntimeError("VLC could not initialize its media backend.")
+    def make_player(self, hwnd, cam, port):
+        m=self.lib.libvlc_media_new_location(self.instance,stream_uri(cam,port).encode())
+        if not m: raise RuntimeError("Could not create VLC media.")
+        for option in (":rtsp-tcp",":network-caching=500",":rtsp-user="+cam["username"],":rtsp-pwd="+cam["password"]):
+            self.lib.libvlc_media_add_option(m,option.encode())
+        p=self.lib.libvlc_media_player_new_from_media(m)
+        if not p:
+            self.lib.libvlc_media_release(m)
+            raise RuntimeError("Could not create VLC player.")
+        self.lib.libvlc_media_player_set_hwnd(p,hwnd)
+        self.lib.libvlc_video_set_mouse_input(p,0)
+        self.lib.libvlc_video_set_key_input(p,0)
+        self.lib.libvlc_audio_set_mute(p,1)
+        if self.lib.libvlc_media_player_play(p)<0:
+            self.lib.libvlc_media_player_release(p); self.lib.libvlc_media_release(m)
+            raise RuntimeError("VLC rejected playback.")
+        return p,m
+    def close_player(self,p,m):
+        if p:
+            self.lib.libvlc_media_player_stop(p); self.lib.libvlc_media_player_release(p)
+        if m: self.lib.libvlc_media_release(m)
+    def shutdown(self):
+        self.lib.libvlc_release(self.instance)
+        self.dll_dir.close()
+
+class VLCStats(C.Structure):
+    # VLC 3 libvlc_media_stats_t. Defined in libvlc_media.h.
+    _fields_ = [(n,t) for n,t in [
+      ("read_bytes",C.c_int),("input_bitrate",C.c_float),("demux_read_bytes",C.c_int),
+      ("demux_bitrate",C.c_float),("demux_corrupted",C.c_int),("demux_discontinuity",C.c_int),
+      ("decoded_video",C.c_int),("decoded_audio",C.c_int),("displayed_pictures",C.c_int),
+      ("lost_pictures",C.c_int),("played_abuffers",C.c_int),("lost_abuffers",C.c_int),
+      ("sent_packets",C.c_int),("sent_bytes",C.c_int),("send_bitrate",C.c_float)]]
+
+def available_ports(n):
+    sockets=[]
+    try:
+        for _ in range(n):
+            s=socket.socket(); s.bind(("127.0.0.1",0)); sockets.append(s)
+        return [s.getsockname()[1] for s in sockets]
+    finally:
+        for s in sockets:s.close()
+
+def listening(port):
+    try:
+        with socket.create_connection(("127.0.0.1",port),timeout=.12): return True
+    except OSError:return False
+
+def api_post(port, cam, action):
+    auth=base64.b64encode((cam["username"]+":"+cam["password"]).encode()).decode()
+    req=urllib.request.Request(f"http://127.0.0.1:{port}/api/{action}",data=b"",method="POST",
+                               headers={"Authorization":"Basic "+auth})
+    # Do not use proxy configuration for loopback requests.
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=3) as response:
+        return 200 <= response.status < 300
+
+class CameraRunner:
+    def __init__(self, owner, cam, i, parent):
+        self.owner=owner; self.cam=cam; self.index=i; self.proc=None; self.p=None; self.media=None
+        self.rtsp=0; self.http=0; self.since=0; self.next_attempt=0; self.failures=0
+        self.last_decoded=None; self.last_frame=0; self.state="Not configured"
+        self.box=tk.Frame(parent,bg=BORDER,highlightthickness=1,highlightbackground=BORDER)
+        self.bar=tk.Frame(self.box,bg=PANEL); self.bar.pack(side="top",fill="x")
+        self.name=tk.Label(self.bar,text=f"{i+1:02d}   {cam['name']}",bg=PANEL,fg=FG,font=("Segoe UI",11,"bold"),anchor="w")
+        self.name.pack(side="left",padx=10,pady=7)
+        self.label=tk.Label(self.bar,text=self.state,bg=PANEL,fg=MUTED,font=("Segoe UI",9))
+        self.label.pack(side="right",padx=10)
+        self.video=tk.Frame(self.box,bg=TILE); self.video.pack(fill="both",expand=True)
+        self.placeholder=tk.Label(self.video,text="Configure this camera",bg=TILE,fg=MUTED,font=("Segoe UI",13))
+        self.placeholder.place(relx=.5,rely=.5,anchor="center")
+        self.name.bind("<Button-1>",lambda e:owner.select(i,False))
+        self.name.bind("<Double-Button-1>",lambda e:owner.select(i,True))
+        self.enabled=configured(cam)
+    def status(self,s):
+        if self.state==s:return
+        self.state=s
+        self.label.configure(text=s,fg=GOOD if s=="Live" else WARN if "retry" in s.lower() or "offline" in s.lower() else MUTED)
+        if not self.p:
+            self.placeholder.configure(text=s)
+            self.placeholder.place(relx=.5,rely=.5,anchor="center")
+    def stop(self):
+        if self.p:
+            self.owner.vlc.close_player(self.p,self.media)
+        self.p=self.media=None
+        if self.proc:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:self.proc.wait(timeout=.7)
+                except subprocess.TimeoutExpired:self.proc.kill()
+            self.proc=None
+    def retry(self, reason):
+        self.stop(); self.failures=min(self.failures+1,6)
+        self.next_attempt=time.monotonic()+min(30,2**self.failures)
+        self.status(reason+" / retry")
+    def tick(self, now):
+        if not self.enabled:return
+        if not self.owner.ready:
+            self.status("Setup required"); return
+        if not self.proc:
+            if now<self.next_attempt:return
+            try:
+                self.rtsp,self.http=available_ports(2)
+                self.proc=subprocess.Popen(command(self.owner.data["decoder"],self.cam,self.rtsp,self.http),
+                    cwd=str(Path(self.owner.data["decoder"]).parent),stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+                self.since=now; self.last_decoded=None; self.last_frame=now
+                self.status("Connecting")
+            except Exception:
+                self.retry("Could not start decoder")
+            return
+        if self.proc.poll() is not None:self.retry("Decoder exited"); return
+        if not self.p:
+            if listening(self.rtsp):
+                try:
+                    self.placeholder.place_forget()
+                    self.p,self.media=self.owner.vlc.make_player(self.video.winfo_id(),self.cam,self.rtsp)
+                    self.since=now; self.last_frame=now
+                    self.status("Buffering"); self.owner.sync_audio()
+                except Exception:self.retry("Playback error")
+            elif now-self.since>25:self.retry("Camera offline")
+            return
+        state=self.owner.vlc.lib.libvlc_media_player_get_state(self.p)
+        if state==3:
+            self.status("Live")
+            self.since=now
+            if now-self.last_frame<10: self.failures=0
+            stats=VLCStats()
+            if self.owner.vlc.lib.libvlc_media_get_stats(self.media,C.byref(stats)):
+                if self.last_decoded is None or stats.decoded_video!=self.last_decoded:
+                    self.last_decoded=stats.decoded_video; self.last_frame=now
+                elif now-self.last_frame>30:self.retry("Stream stalled")
+        elif state in (5,6,7) or now-self.since>30:
+            self.retry("Stream unavailable")
+        else:self.status("Buffering")
+    def set_audio(self,on):
+        if self.p:
+            self.owner.vlc.lib.libvlc_audio_set_mute(self.p,0 if on else 1)
+
+class Hotkey(threading.Thread):
+    def __init__(self, events):
+        super().__init__(daemon=True); self.events=events; self.tid=0
+    def run(self):
+        u=C.windll.user32; k=C.windll.kernel32
+        self.tid=k.GetCurrentThreadId(); msg=W.MSG()
+        # Create the message queue before registering the thread hotkey.
+        u.PeekMessageW(C.byref(msg),None,0,0,0)
+        if not u.RegisterHotKey(None,1,0x0002|0x0001|0x4000,ord("C")):
+            self.events.put(("hotkey",False));return
+        self.events.put(("hotkey",True))
+        try:
+            while u.GetMessageW(C.byref(msg),None,0,0)>0:
+                if msg.message==0x0312:self.events.put(("toggle",None))
+        finally:u.UnregisterHotKey(None,1)
+    def close(self):
+        if self.tid:C.windll.user32.PostThreadMessageW(self.tid,0x12,0,0)
+
+class App:
+    def __init__(self,root):
+        self.root=root; self.events=queue.Queue(); self.hidden=False; self.hotkey_ok=False
+        self.selected=0; self.single=False; self.audio=False; self.runners=[]; self.vlc=None
+        self.dialog=None; self.ready=False; self.generation=0; self.closing=False
+        self.root.title(APP); self.root.configure(bg=BG); self.root.protocol("WM_DELETE_WINDOW",self.quit)
+        self.root.geometry("1100x700"); self.root.attributes("-fullscreen",True)
+        self.root.bind("<Escape>",lambda e:self.toggle() if not self.dialog else None)
+        self.root.bind("<Control-Alt-c>",lambda e:self.toggle() if not self.hotkey_ok and not self.dialog else None)
+        try:self.data=load_config()
+        except Exception:
+            self.data=fresh()
+            messagebox.showwarning(APP,"Saved settings could not be read. Existing file is preserved until you explicitly save new settings.")
+        if not self.data.get("decoder"): self.data["decoder"]=find_decoder()
+        self.build()
+        self.hotkey=Hotkey(self.events); self.hotkey.start()
+        self.apply(self.data)
+        self.root.after(250,self.poll)
+        self.root.after(600,self.tick)
+        if not any(configured(c) for c in self.data["cameras"]) or not self.ready:
+            self.root.after(500,self.settings)
+    def button(self, parent, text, fn, **kw):
+        opts=dict(text=text,command=fn,bg="#303a46",fg=FG,activebackground=ACCENT,activeforeground=FG,
+                  font=("Segoe UI",10,"bold"),bd=0,padx=10,pady=8,cursor="hand2",relief="flat")
+        opts.update(kw);return tk.Button(parent,**opts)
+    def heading(self,parent,text):
+        tk.Label(parent,text=text,bg=PANEL,fg=MUTED,font=("Segoe UI",10,"bold"),anchor="w").pack(fill="x",padx=12,pady=(10,5))
+    def build(self):
+        header=tk.Frame(self.root,bg=PANEL);header.pack(fill="x",side="top")
+        tk.Label(header,text="CCTV WALL",bg=PANEL,fg=FG,font=("Segoe UI",15,"bold")).pack(side="left",padx=15,pady=10)
+        self.summary=tk.Label(header,text="",bg=PANEL,fg=MUTED,font=("Segoe UI",10))
+        self.summary.pack(side="left")
+        self.clock=tk.Label(header,bg=PANEL,fg=MUTED,font=("Segoe UI",11))
+        self.clock.pack(side="right",padx=14)
+        body=tk.Frame(self.root,bg=BG);body.pack(fill="both",expand=True)
+        self.side=tk.Frame(body,bg=PANEL,width=242)
+        self.side.pack(side="right",fill="y",padx=(4,0));self.side.pack_propagate(False)
+        self.area=tk.Frame(body,bg=BG);self.area.pack(side="left",fill="both",expand=True,padx=5,pady=5)
+        self.heading(self.side,"VIEW")
+        self.number_host=tk.Frame(self.side,bg=PANEL);self.number_host.pack(fill="x",padx=12)
+        self.grid_btn=self.button(self.side,"All cameras",self.grid_mode);self.grid_btn.pack(fill="x",padx=12,pady=5)
+        self.heading(self.side,"SELECTED CAMERA")
+        self.selected_label=tk.Label(self.side,text="",bg=PANEL,fg=FG,font=("Segoe UI",12,"bold"),wraplength=205,anchor="w")
+        self.selected_label.pack(fill="x",padx=12)
+        self.heading(self.side,"ROTATION")
+        d=tk.Frame(self.side,bg=PANEL);d.pack(padx=12,pady=(0,3),fill="x")
+        for j in range(3):d.grid_columnconfigure(j,weight=1,uniform="d")
+        self.controls=[]
+        for title,direction,r,c in [("↑","up",0,1),("←","left",1,0),("→","right",1,2),("↓","down",2,1)]:
+            b=self.button(d,title,lambda direction=direction:self.control("ptz/"+direction),font=("Segoe UI",15,"bold"),pady=3)
+            b.grid(row=r,column=c,sticky="ew",padx=2,pady=2);self.controls.append(b)
+        tk.Label(d,text="PTZ",bg=PANEL,fg=MUTED,font=("Segoe UI",9)).grid(row=1,column=1)
+        self.heading(self.side,"LIGHT")
+        light=tk.Frame(self.side,bg=PANEL);light.pack(fill="x",padx=12)
+        for txt,mode in [("On","on"),("Off","off"),("Auto","auto")]:
+            b=self.button(light,txt,lambda mode=mode:self.control("light/"+mode),padx=4,pady=7)
+            b.pack(side="left",fill="x",expand=True,padx=2);self.controls.append(b)
+        self.heading(self.side,"SPEAKER")
+        self.audio_btn=self.button(self.side,"Audio: muted",self.audio_toggle)
+        self.audio_btn.pack(fill="x",padx=12,pady=2)
+        self.feedback=tk.Label(self.side,text="",bg=PANEL,fg=WARN,font=("Segoe UI",9),wraplength=210,justify="left",anchor="w")
+        self.feedback.pack(fill="x",padx=12,pady=4)
+        bottom=tk.Frame(self.side,bg=PANEL);bottom.pack(side="bottom",fill="x",padx=12,pady=12)
+        self.button(bottom,"Camera settings",self.settings).pack(fill="x",pady=3)
+        self.button(bottom,"Windows mode",self.toggle,bg=ACCENT).pack(fill="x",pady=3)
+        self.button(bottom,"Exit",self.quit,bg=PANEL,fg=MUTED,pady=3).pack(fill="x")
+        self.hotkey_label=tk.Label(bottom,text=HOTKEY+"   ·   Toggle",bg=PANEL,fg=MUTED,font=("Segoe UI",9))
+        self.hotkey_label.pack(pady=3)
+    def apply(self,data):
+        self.generation+=1
+        for r in self.runners:r.stop();r.box.destroy()
+        self.runners=[]
+        if self.vlc:
+            self.vlc.shutdown();self.vlc=None
+        self.data=data;self.ready=False;self.selected=0;self.single=False;self.audio=False
+        try:
+            if not Path(data["decoder"]).is_file():raise RuntimeError("Select V380Decoder.exe in camera settings.")
+            self.vlc=VLC(data.get("vlc",""));self.ready=True
+        except Exception as e:self.feedback.configure(text=str(e))
+        for i,cam in enumerate(data["cameras"]):
+            self.runners.append(CameraRunner(self,cam,i,self.area))
+        self.rebuild_numbers();self.render()
+        if self.ready:self.feedback.configure(text="Ready")
+        self.sync_audio()
+    def rebuild_numbers(self):
+        for child in self.number_host.winfo_children():child.destroy()
+        self.num=[]
+        # Scroll selector for larger installations; first four buttons always in view.
+        canvas=tk.Canvas(self.number_host,bg=PANEL,highlightthickness=0,height=72)
+        scroll=ttk.Scrollbar(self.number_host,orient="vertical",command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set);canvas.pack(side="left",fill="x",expand=True)
+        if len(self.runners)>8:scroll.pack(side="right",fill="y")
+        inner=tk.Frame(canvas,bg=PANEL);win=canvas.create_window((0,0),window=inner,anchor="nw")
+        canvas.bind("<Configure>",lambda e:canvas.itemconfigure(win,width=e.width))
+        inner.bind("<Configure>",lambda e:canvas.configure(scrollregion=canvas.bbox("all")))
+        for col in range(4):inner.grid_columnconfigure(col,weight=1,uniform="cams")
+        for i in range(len(self.runners)):
+            b=self.button(inner,str(i+1),lambda i=i:self.select(i,True),padx=2,pady=5)
+            b.grid(row=i//4,column=i%4,sticky="ew",padx=2,pady=2);self.num.append(b)
+    def render(self):
+        for r in self.runners:r.box.grid_forget()
+        for n in range(32):
+            self.area.grid_rowconfigure(n,weight=0,uniform="")
+            self.area.grid_columnconfigure(n,weight=0,uniform="")
+        n=len(self.runners)
+        if not n:return
+        if self.single:
+            self.area.grid_rowconfigure(0,weight=1);self.area.grid_columnconfigure(0,weight=1)
+            self.runners[self.selected].box.grid(row=0,column=0,sticky="nsew",padx=3,pady=3)
+        else:
+            cols,rows=layout(n)
+            for j in range(cols):self.area.grid_columnconfigure(j,weight=1,uniform="cols")
+            for j in range(rows):self.area.grid_rowconfigure(j,weight=1,uniform="rows")
+            for i,r in enumerate(self.runners):r.box.grid(row=i//cols,column=i%cols,sticky="nsew",padx=3,pady=3)
+        for i,r in enumerate(self.runners):
+            r.box.configure(highlightbackground=ACCENT if i==self.selected else BORDER)
+            self.num[i].configure(bg=ACCENT if i==self.selected else "#303a46")
+        self.grid_btn.configure(bg=ACCENT if not self.single else "#303a46")
+        self.selected_label.configure(text=self.runners[self.selected].cam["name"])
+        self.root.update_idletasks()
+    def select(self,i,single):
+        self.selected=i
+        if single:self.single=True
+        self.feedback.configure(text="")
+        self.render();self.sync_audio()
+    def grid_mode(self):
+        self.single=False;self.render()
+    def sync_audio(self):
+        for i,r in enumerate(self.runners):r.set_audio(self.audio and not self.hidden and i==self.selected)
+        self.audio_btn.configure(text="Audio: on" if self.audio else "Audio: muted",bg=ACCENT if self.audio else "#303a46")
+    def audio_toggle(self):
+        self.audio=not self.audio;self.sync_audio()
+    def control(self, action):
+        if not self.runners:return
+        r=self.runners[self.selected]
+        if not r.proc or not r.p:
+            self.feedback.configure(text="Camera is not connected.");return
+        self.feedback.configure(text="Sending command…")
+        generation=self.generation; index=self.selected
+        def call():
+            try:
+                api_post(r.http,r.cam,action); result="Command sent."
+            except urllib.error.HTTPError as e:
+                result=f"Control unavailable (HTTP {e.code})."
+            except Exception:result="Camera control did not respond."
+            self.events.put(("control",(generation,index,result)))
+        threading.Thread(target=call,daemon=True).start()
+    def tick(self):
+        if self.closing:return
+        now=time.monotonic()
+        for r in self.runners:r.tick(now)
+        self.sync_audio()
+        count=sum(r.state=="Live" for r in self.runners)
+        self.summary.configure(text=f"{count}/{len(self.runners)} live")
+        self.clock.configure(text=time.strftime("%H:%M:%S"))
+        active=bool(self.runners and self.runners[self.selected].state=="Live")
+        for b in self.controls:b.configure(state="normal" if active else "disabled")
+        self.root.after(1000,self.tick)
+    def poll(self):
+        if self.closing:return
+        while True:
+            try:kind,val=self.events.get_nowait()
+            except queue.Empty:break
+            if kind=="hotkey":
+                self.hotkey_ok=val
+                if not val:self.hotkey_label.configure(text="Hotkey unavailable; use taskbar")
+            elif kind=="toggle":self.toggle()
+            elif kind=="control":
+                gen,i,result=val
+                if gen==self.generation and i==self.selected:self.feedback.configure(text=result)
+        self.root.after(100,self.poll)
+    def toggle(self):
+        if self.dialog and self.dialog.winfo_exists():return
+        if self.hidden:
+            self.hidden=False
+            self.root.deiconify();self.root.attributes("-fullscreen",True)
+            self.root.lift();self.root.focus_force();self.sync_audio();self.render()
+        else:
+            self.hidden=True;self.sync_audio()
+            if self.hotkey_ok:self.root.withdraw()
+            else:
+                self.root.attributes("-fullscreen",False);self.root.iconify()
+                # taskbar restoration should restore fullscreen and audio state
+                def resume(e):
+                    if e.widget is self.root and self.hidden:
+                        self.root.unbind("<Map>");self.hidden=False
+                        self.root.attributes("-fullscreen",True);self.sync_audio()
+                self.root.bind("<Map>",resume)
+    def settings(self):
+        if self.dialog and self.dialog.winfo_exists():self.dialog.lift();return
+        self.dialog=tk.Toplevel(self.root);w=self.dialog
+        w.title("Camera settings");w.configure(bg=PANEL);w.geometry("780x555");w.transient(self.root);w.grab_set()
+        w.minsize(690,510)
+        def cancel():
+            w.destroy();self.dialog=None
+        w.protocol("WM_DELETE_WINDOW",cancel)
+        work=[dict(c) for c in self.data["cameras"]]
+        decoder=tk.StringVar(value=self.data.get("decoder",""))
+        vlc=tk.StringVar(value=self.data.get("vlc",""))
+        start=tk.BooleanVar(value=self.data.get("startup",True))
+        top=tk.Frame(w,bg=PANEL);top.pack(fill="x",padx=15,pady=10)
+        def pathrow(label,var,browse):
+            row=tk.Frame(top,bg=PANEL);row.pack(fill="x",pady=3)
+            tk.Label(row,text=label,width=15,anchor="w",bg=PANEL,fg=FG).pack(side="left")
+            ttk.Entry(row,textvariable=var).pack(side="left",fill="x",expand=True,padx=5)
+            self.button(row,"Browse",browse,pady=4).pack(side="right")
+        def pick_decoder():
+            p=filedialog.askopenfilename(parent=w,title="Select V380Decoder.exe",filetypes=[("Executable","*.exe")])
+            if p:decoder.set(p)
+        def pick_vlc():
+            p=filedialog.askdirectory(parent=w,title="Select VLC folder containing libvlc.dll")
+            if p:vlc.set(p)
+        pathrow("V380 Decoder",decoder,pick_decoder)
+        pathrow("VLC folder (opt.)",vlc,pick_vlc)
+        center=tk.Frame(w,bg=PANEL);center.pack(fill="both",expand=True,padx=15,pady=5)
+        left=tk.Frame(center,bg=PANEL);left.pack(side="left",fill="y",padx=(0,15))
+        lb=tk.Listbox(left,width=23,bg=BG,fg=FG,selectbackground=ACCENT,font=("Segoe UI",11),exportselection=False,bd=0)
+        lb.pack(fill="both",expand=True)
+        side_buttons=tk.Frame(left,bg=PANEL);side_buttons.pack(fill="x",pady=5)
+        form=tk.Frame(center,bg=PANEL);form.pack(side="left",fill="both",expand=True)
+        keys=[("name","Display name"),("id","Device ID"),("ip","Local IP address"),("username","Device username"),("password","Device password")]
+        vars={k:tk.StringVar() for k,_ in keys}
+        for k,label in keys:
+            tk.Label(form,text=label,anchor="w",bg=PANEL,fg=MUTED,font=("Segoe UI",10)).pack(fill="x",pady=(4,1))
+            ttk.Entry(form,textvariable=vars[k],show="*" if k=="password" else "").pack(fill="x")
+        tk.Label(form,text="Leave Device ID and IP blank for unused slots.\nUse your camera credentials, not the V380 account login.",bg=PANEL,fg=MUTED,anchor="w",justify="left",wraplength=360).pack(fill="x",pady=8)
+        current=[None]
+        def stash():
+            if current[0] is not None and current[0]<len(work):
+                work[current[0]]={k:v.get() for k,v in vars.items()}
+        def refresh(i):
+            lb.delete(0,"end")
+            for j,c in enumerate(work):lb.insert("end",f"{j+1}. {c['name']}")
+            lb.selection_set(i);lb.activate(i);current[0]=i
+            for k,v in vars.items():v.set(work[i].get(k,""))
+        def selected(e):
+            val=lb.curselection()
+            if val and val[0]!=current[0]:
+                stash();refresh(val[0])
+        lb.bind("<<ListboxSelect>>",selected)
+        def add():
+            stash()
+            if len(work)>=32:messagebox.showinfo(APP,"Maximum 32 configured slots in this version.",parent=w);return
+            work.append(blank(len(work)+1));refresh(len(work)-1)
+        def remove():
+            if len(work)<=1:return
+            stash();i=current[0]
+            if messagebox.askyesno(APP,"Remove this slot from the dashboard (camera itself is unaffected)?",parent=w):
+                work.pop(i);current[0]=None;refresh(min(i,len(work)-1))
+        self.button(side_buttons,"+ Add",add,pady=5).pack(side="left",fill="x",expand=True)
+        self.button(side_buttons,"Remove",remove,pady=5,padx=5).pack(side="right",fill="x",expand=True)
+        refresh(0)
+        foot=tk.Frame(w,bg=PANEL);foot.pack(side="bottom",fill="x",padx=15,pady=12)
+        tk.Checkbutton(foot,text="Start automatically at Windows sign-in",variable=start,bg=PANEL,fg=FG,
+                       selectcolor=BG,activebackground=PANEL,activeforeground=FG).pack(side="left")
+        def save():
+            stash()
+            try:
+                exe=Path(decoder.get()).expanduser()
+                if not exe.is_file():raise ValueError("Select the extracted V380Decoder.exe.")
+                newcams=[validate(c) for c in work]
+                ids=[c["id"] for c in newcams if configured(c)]
+                if len(ids)!=len(set(ids)):raise ValueError("Each configured camera must have a different Device ID.")
+                vdir=vlc.get().strip()
+                if vdir and not (Path(vdir)/"libvlc.dll").is_file():raise ValueError("Select VLC's actual install folder.")
+                data=dict(decoder=str(exe.resolve()),vlc=vdir,startup=start.get(),cameras=newcams)
+                save_config(data)
+                set_startup(start.get())
+            except Exception as e:
+                messagebox.showerror(APP,str(e),parent=w);return
+            w.destroy();self.dialog=None;self.apply(data)
+        self.button(foot,"Save and apply",save,bg=ACCENT).pack(side="right")
+        self.button(foot,"Cancel",cancel).pack(side="right",padx=5)
+    def quit(self):
+        if not messagebox.askyesno(APP,"Close the wall and stop its decoder processes?"):return
+        self.closing=True;self.hotkey.close()
+        for r in self.runners:r.stop()
+        if self.vlc:self.vlc.shutdown()
+        self.root.destroy()
+
+def main():
+    if os.name!="nt":raise SystemExit("This is a Windows application.")
+    # Prevent duplicate dashboard processes. The hotkey remains active while hidden.
+    C.windll.kernel32.CreateMutexW.argtypes=[C.c_void_p,W.BOOL,W.LPCWSTR]
+    C.windll.kernel32.CreateMutexW.restype=C.c_void_p
+    mutex=C.windll.kernel32.CreateMutexW(None,False,"Local\\V380CCTVWall")
+    exists=(C.windll.kernel32.GetLastError()==183)
+    root=tk.Tk()
+    if exists:
+        root.withdraw();messagebox.showinfo(APP,"Already running. Press "+HOTKEY+" to bring it back.");root.destroy();return
+    try:
+        app=App(root);root.mainloop()
+    finally:
+        C.windll.kernel32.CloseHandle.argtypes=[C.c_void_p]
+        if mutex:C.windll.kernel32.CloseHandle(mutex)
+if __name__=="__main__": main()
