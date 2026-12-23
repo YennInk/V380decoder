@@ -6,7 +6,7 @@ import cctv
 
 class Tests(unittest.TestCase):
     def setUp(self):
-        self.cam=dict(name="Example",id="12345678",ip="192.0.2.10",username="test",password="p@ss:/ word!")
+        self.cam=dict(name="Example",id="12345678",ip="192.0.2.10",username="test",password="p@ss:/ word!",lens_layout="single")
     def test_blank_slots(self):
         self.assertEqual(len(cctv.fresh()["cameras"]),4)
         self.assertFalse(cctv.configured(cctv.blank(1)))
@@ -247,14 +247,15 @@ class Tests(unittest.TestCase):
         def mockcrypt(data,decrypt=False):return data[::-1]
         with tempfile.TemporaryDirectory() as d, patch.object(cctv,"CONFIG",Path(d)/"settings.json"), patch.object(cctv,"BASE",Path(d)), patch.object(cctv,"crypt",side_effect=mockcrypt):
             data=cctv.fresh()
-            data["cameras"][0]=dict(self.cam,source="cloud",ip="")
+            data["cameras"][0]=dict(self.cam,source="cloud",ip="",lens_layout="dual_stacked")
             data["cameras"][1]=dict(self.cam,id="87654321")
+            del data["cameras"][1]["lens_layout"]
             cctv.save_config(data)
             raw=cctv.CONFIG.read_text()
             self.assertNotIn(self.cam["password"],raw)
             loaded=cctv.load_config()
             self.assertEqual(loaded["cameras"][0],data["cameras"][0])
-            self.assertEqual(loaded["cameras"][1],dict(data["cameras"][1],source="lan"))
+            self.assertEqual(loaded["cameras"][1],dict(data["cameras"][1],source="lan",lens_layout="single"))
             self.assertEqual(loaded["cameras"][2]["source"],"lan")
     def test_cloud_connection_waits_longer(self):
         r=cctv.CameraRunner.__new__(cctv.CameraRunner)
@@ -265,4 +266,68 @@ class Tests(unittest.TestCase):
         self.assertFalse(r.playback_ready(121))
         self.assertTrue(r.playback_ready(122))
         self.assertGreater(cctv.connection_waits(r.cam)[1],cctv.connection_waits(self.cam)[1])
+    def test_retry_policy(self):
+        self.assertEqual([cctv.retry_delay(i) for i in range(1,6)],[2,5,900,900,900])
+        self.assertEqual(cctv.retry_countdown(900),"15m 00s")
+        r=cctv.CameraRunner.__new__(cctv.CameraRunner)
+        r.failures=0;r.stop=Mock();r.log=Mock();r.status=Mock();r.label=Mock();r.placeholder=Mock()
+        with patch.object(cctv.time,"monotonic",return_value=100):
+            for delay in (2,5,900,900):
+                r.retry("Camera unavailable")
+                self.assertEqual(r.next_attempt,100+delay)
+                r.status.assert_called_with("Offline")
+            r.enabled=True;r.owner=Mock();r.owner.ready=True;r.proc=None
+            self.assertTrue(r.request_retry(100))
+            self.assertEqual(r.failures,0)
+            self.assertEqual(r.next_attempt,100)
+    def test_exit_code_diagnostic_not_tile(self):
+        r=cctv.CameraRunner.__new__(cctv.CameraRunner)
+        r.enabled=True;r.owner=Mock();r.stopping=Mock(return_value=False)
+        r.proc=Mock();r.proc.poll.return_value=0;r.proc.returncode=0
+        r.log=Mock();r.retry=Mock();r.auth_error=""
+        r.tick(0)
+        r.log.assert_called_with("Decoder process ended (exit code 0).")
+        r.retry.assert_called_once_with("Camera unavailable")
+    def test_lens_geometry(self):
+        self.assertEqual(cctv.crop_geometry("top",1920,2160),b"1920x1080+0+0")
+        self.assertEqual(cctv.crop_geometry("bottom",1920,2160),b"1920x1080+0+1080")
+        self.assertIsNone(cctv.crop_geometry("both",1920,2160))
+        with self.assertRaises(ValueError):cctv.crop_geometry("top",1920,1080)
+        with self.assertRaises(ValueError):cctv.validate(dict(self.cam,lens_layout="invalid"))
+        self.assertEqual(cctv.validate(dict(self.cam,lens_layout="dual_stacked"))["lens_layout"],"dual_stacked")
+    def test_lens_applies_crop_and_restores_full_stream(self):
+        r=cctv.CameraRunner.__new__(cctv.CameraRunner)
+        r.cam=dict(self.cam,lens_layout="dual_stacked");r.p=123;r.vlc=Mock()
+        r.vlc.has_crop_support=True;r.raw_size=(1920,2160)
+        r.lens_view="bottom";r.applied_lens=None;r.log=Mock()
+        self.assertEqual(r.apply_lens_view(),"")
+        r.vlc.lib.libvlc_video_set_crop_geometry.assert_called_with(123,b"1920x1080+0+1080")
+        r.lens_view="both";self.assertEqual(r.apply_lens_view(),"")
+        r.vlc.lib.libvlc_video_set_crop_geometry.assert_called_with(123,None)
+        r.raw_size=(1920,1080);r.lens_view="top"
+        self.assertIn("non-stacked",r.apply_lens_view())
+        self.assertEqual(r.lens_view,"both")
+    def test_f9_restore_single_press_and_stale_callback(self):
+        app=cctv.App.__new__(cctv.App)
+        app.root=Mock();app.root.state.return_value="normal"
+        app.hidden=False;app.closing=False;app.dialog=None;app.window_generation=0;app.minimizing=False
+        app.sync_audio=Mock()
+        app.toggle()
+        self.assertTrue(app.hidden)
+        app.root.iconify.assert_called_once()
+        app.root.state.return_value="iconic"
+        app.toggle()
+        self.assertFalse(app.hidden)
+        app.root.deiconify.assert_called_once()
+        app.root.state.assert_called_with("normal")
+        restore=app.root.after.call_args.args[1]
+        app.root.state.return_value="normal"
+        restore()
+        app.root.attributes.assert_any_call("-fullscreen",True)
+        release=app.root.after.call_args.args[1];release()
+        app.root.attributes.assert_called_with("-topmost",False)
+        app.toggle()
+        app.root.attributes.reset_mock()
+        restore()  # A pending callback must not restore a newly minimized wall.
+        app.root.attributes.assert_not_called()
 if __name__=="__main__":unittest.main()
