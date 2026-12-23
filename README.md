@@ -14,7 +14,7 @@ An independent fullscreen Windows CCTV viewer for existing V380 cameras that wor
 
 1. Close any existing manually launched decoder and VLC stream.
 2. Download this repository as a ZIP and extract it.
-3. Double-click **Install.cmd**. It closes any installed v1.0.x or newer dashboard, copies the new files, then opens the new version. No reboot or camera setup is needed when upgrading. Check the version in the header (v1.3.0).
+3. Double-click **Install.cmd**. It closes any installed v1.0.x or newer dashboard, copies the new files, then opens the new version. No reboot or camera setup is needed when upgrading. Check the version in the header (v1.4.0).
 4. In Camera settings, browse to the already-extracted V380Decoder.exe. Leave VLC folder empty if VLC is installed in its usual location.
 5. For each camera select **LAN** (same local network) or **Cloud** (remote via internet). Enter its device ID, username and password. LAN also requires a local IP. Leave an unused slot's Device ID, password and LAN IP empty. Click **Save and apply**.
 6. Keep **Start automatically at Windows sign-in** checked. Future sign-ins automatically start the wall and configured decoders. It does not set up auto-login or bypass the Windows lock screen.
@@ -30,6 +30,12 @@ Starting with v1.3.0, connection mode is configured per camera. Existing saved c
 - **Cloud:** select Cloud in Camera settings. Enter the Device ID, device username and device password; the IP field is disabled. The decoder uses its documented `--source cloud` mode to discover the V380 relay. Both the camera and PC need internet access, even if they are in different buildings. No incoming port forwarding is needed. A previously entered LAN IP stays saved for switching back, but is never included in the cloud command.
 
 You can mix both modes in the same grid. Cloud tiles are marked "Cloud" and get longer connection timeouts. Cloud depends on V380's relay availability, camera firmware and network conditions; latency and data use may be higher than LAN. A camera working in the official V380 app does not guarantee that the independent decoder can stream it remotely. Cloud is opt-in per camera; the dashboard never automatically switches a failing LAN camera to the cloud. Only add cameras you own or have permission to monitor.
+
+## Dual-lens cameras
+
+For a dual-screen V380 camera, select **Video layout → Dual lenses (stacked)** in its Camera settings. The normal **Both** view displays the entire stream; **Top** and **Bottom** in the sidebar crop a vertically combined stream to its respective half. F11 enlarges the selected view. Diagnostics reports the decoded resolution when available. This works only when the decoder returns a vertically combined image; a camera that sends independent lens channels may expose just one lens through the upstream decoder, which provides a single RTSP /live stream. Hardware support must be verified with the actual device. The 4G camera must be powered, have working mobile data and be accessible over the V380 relay for Cloud mode.
+
+Passwords remain protected by Windows DPAPI on disk. The **Show password** checkbox in Camera settings reveals the current camera password temporarily; it resets when switching to another camera.
 
 ## Everyday use
 
@@ -49,7 +55,7 @@ Each decoder receives its own dynamically allocated RTSP/API port. Cameras start
 
 ## Troubleshooting: connecting, live, then decoder exited/retry
 
-Select the affected camera, click **Diagnostics**, wait for the next failure, then click **Copy diagnostics**. Review the output and share the error lines (not private credentials). This shows the decoder's exit code and recent error messages. Disconnected (decoder 0) means the decoder process ended normally, not necessarily that the camera connection was healthy. The status alone does not identify the cause. The retry delay increases for repeated short-lived connections, up to 30 seconds.
+Select the affected camera, click **Diagnostics**, wait for the next failure, then click **Copy diagnostics**. Review the output and share the error lines (not private credentials). This shows the decoder's exit code and recent error messages. Disconnected (decoder 0) means the decoder process ended normally, not necessarily that the camera connection was healthy. The status alone does not identify the cause. The dashboard now shows Offline (or a login-related message) with the next check countdown rather than a raw decoder exit code. The first two failed connection attempts are followed by 2- and 5-second retries; after the third failure, checks occur every 15 minutes until a connection becomes stable. Select the camera and click **Retry selected camera** to try immediately (for example, after charging it). The raw exit code remains in Diagnostics.
 
 For controls, the button flashes and the sidebar reports whether the decoder accepted the request, failed with an HTTP error, or did not respond. Acceptance is not confirmation of physical movement; compatibility depends on the camera and decoder. If controls do not work, copy Diagnostics after pressing an affected button.
 
@@ -83,4 +89,4 @@ For Cloud cameras, the decoder contacts V380-operated relay infrastructure; came
 
 Python/Tkinter supplies the UI and local settings. VLC 3.x is loaded directly via ctypes for embedded rendering, so no pip dependencies are necessary. V380 Decoder handles the proprietary camera protocol and provides RTSP/PTZ/light functionality. See its documentation for camera compatibility.
 
-Run portable unit tests from the source folder with `python -m unittest -v test_cctv.py`. These cover configuration migration, mixed LAN/cloud validation and duplicate checks, LAN/cloud decoder CLI construction, connection timeouts, unique ports, authenticated control calls, API error responses, siren request ordering, session targeting, selected-camera volume, background teardown, independent selection/fullscreen behavior and layout calculations. Actual video playback, Windows startup, hotkey registration, and camera PTZ/light behavior require testing on the target Windows PC and camera firmware. This release does not include recording, talk-back, or remote access to the dashboard itself. Cloud mode is incoming remote-camera viewing only.
+Run portable unit tests from the source folder with `python -m unittest -v test_cctv.py`. These cover configuration migration, mixed LAN/cloud validation and duplicate checks, LAN/cloud decoder CLI construction, connection timeouts, unique ports, authenticated control calls, API error responses, siren request ordering, session targeting, selected-camera volume, background teardown, independent selection/fullscreen behavior, staged F9 restoration, offline retry policy, and dual-lens crop calculations. Actual video playback, Windows startup, hotkey registration, and camera PTZ/light behavior require testing on the target Windows PC and camera firmware. This release does not include recording, talk-back, or remote access to the dashboard itself. Cloud mode is incoming remote-camera viewing only.
