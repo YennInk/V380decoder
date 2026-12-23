@@ -8,12 +8,14 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP = "V380 CCTV Wall"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 BASE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "V380CCTV"
 CONFIG = BASE / "settings.json"
 BG, PANEL, TILE, BORDER = "#101419", "#1a2028", "#090d11", "#323d49"
 FG, MUTED, ACCENT, GOOD, WARN = "#e9eef4", "#a2afbf", "#308779", "#61c9a7", "#e5b475"
 HOTKEY = "F9"
+OFFLINE_RETRY_SECONDS = 15*60
+QUICK_FAILURE_LIMIT = 3
 SIREN_SECONDS = 5
 SIREN_ON = f"siren/on?seconds={SIREN_SECONDS}"
 SIREN_OFF = "siren/off"
@@ -23,8 +25,27 @@ def connection_source(cam):
     # Settings written by older versions had no source field.
     return str(cam.get("source","lan")).strip().lower()
 
+def lens_layout(cam):
+    return str(cam.get("lens_layout","single")).strip().lower()
+
+def retry_delay(failures):
+    return OFFLINE_RETRY_SECONDS if failures>=QUICK_FAILURE_LIMIT else (2 if failures<=1 else 5)
+
+def retry_countdown(seconds):
+    seconds=max(0,math.ceil(seconds))
+    return f"{seconds//60}m {seconds%60:02d}s" if seconds>=60 else f"{seconds}s"
+
+def crop_geometry(view,width,height):
+    """The decoder publishes one stream; crop a confirmed vertical composite only."""
+    if view=="both":return None
+    if view not in ("top","bottom"):raise ValueError("Unknown lens view.")
+    if width<=0 or height<=0:raise ValueError("Waiting for video size.")
+    if height<width*.8:raise ValueError("The returned video is not a vertical dual-lens composite.")
+    half=height//2
+    return f"{width}x{half}+0+{0 if view=='top' else height-half}".encode()
+
 def blank(i):
-    return dict(name=f"Camera {i}", id="", source="lan", ip="", username="admin", password="")
+    return dict(name=f"Camera {i}", id="", source="lan", lens_layout="single", ip="", username="admin", password="")
 
 def fresh():
     return dict(decoder="", vlc="", startup=True, cameras=[blank(i) for i in range(1, 5)])
@@ -35,10 +56,13 @@ def configured(cam):
                 (source=="cloud" or (source=="lan" and cam.get("ip"))))
 
 def validate(cam):
+    original=cam
     source=connection_source(cam)
     cam = {k:str(cam.get(k,"")).strip() if k != "password" else str(cam.get(k,""))
            for k in ("name","id","ip","username","password")}
     cam["source"]=source
+    cam["lens_layout"]=lens_layout(original)
+    if cam["lens_layout"] not in ("single","dual_stacked"):raise ValueError("Choose a valid lens layout.")
     if not cam["name"]: raise ValueError("A camera name is required.")
     if source not in ("lan","cloud"): raise ValueError(f"{cam['name']}: choose LAN or Cloud.")
     # A remembered LAN IP is ignored in cloud mode, including on an unused slot.
@@ -109,6 +133,7 @@ def load_config():
     data=json.loads(CONFIG.read_text(encoding="utf-8"))
     for cam in data["cameras"]:
         cam.setdefault("source","lan")
+        cam.setdefault("lens_layout","single")
         blob=cam.pop("password_dpapi","")
         cam["password"]=crypt(base64.b64decode(blob),True).decode("utf-8") if blob else ""
     return data
@@ -178,6 +203,11 @@ class VLC:
         }
         for name,(ret,args) in funcs.items():
             f=getattr(self.lib,name); f.restype=ret; f.argtypes=args
+        self.has_crop_support=all(hasattr(self.lib,f) for f in ("libvlc_video_get_size","libvlc_video_set_crop_geometry"))
+        if self.has_crop_support:
+            f=self.lib.libvlc_video_get_size;f.restype=I
+            f.argtypes=[P,C.c_uint,C.POINTER(C.c_uint),C.POINTER(C.c_uint)]
+            f=self.lib.libvlc_video_set_crop_geometry;f.restype=None;f.argtypes=[P,S]
         opts=[b"--no-video-title-show",b"--no-osd",b"--quiet",b"--network-caching=500",b"--rtsp-tcp"]
         self.instance=self.lib.libvlc_new(len(opts),(S*len(opts))(*opts))
         if not self.instance: raise RuntimeError("VLC could not initialize its media backend.")
@@ -290,6 +320,7 @@ class CameraRunner:
         self.rtsp=0; self.http=0; self.since=0; self.next_attempt=time.monotonic()+i*1.2; self.failures=0
         self.cleanup=None; self.player_cleanup=None; self.vlc=owner.vlc
         self.decoder_started=0;self.stream_ready_at=0;self.next_playback=0;self.playback_failures=0
+        self.offline_reason="";self.auth_error="";self.lens_view="both";self.applied_lens=None;self.raw_size=None
         self.last_decoded=None; self.last_frame=0; self.live_since=None; self.state="Not configured"
         self.logs=deque(maxlen=100);self.log_lock=threading.Lock()
         self.control_queue=queue.Queue(maxsize=3);self.control_worker=None;self.control_closed=False
@@ -316,8 +347,12 @@ class CameraRunner:
             for line in proc.stdout:
                 # The RTSP listener starts before camera authentication and before
                 # the first video data. Do not confuse a listening port with a live stream.
-                if proc is self.proc and "[RECV]" in line and "mode=" in line:
-                    self.stream_ready_at=time.monotonic()
+                if proc is self.proc:
+                    if "[RECV]" in line and "mode=" in line:self.stream_ready_at=time.monotonic()
+                    if "[AUTH]" in line and any(msg in line.lower() for msg in ("invalid username","invalid password","invalid device id")):
+                        self.auth_error="Check device login"
+                    elif "[AUTH]" in line and "login failed result" in line:
+                        self.auth_error="Cloud login unavailable" if connection_source(self.cam)=="cloud" else "Camera login unavailable"
                 self.log(line)
         except (OSError,ValueError):pass
         finally:
@@ -336,6 +371,7 @@ class CameraRunner:
         # Detach handles before starting teardown, so UI actions never use released players.
         proc,p,m,vlc=self.proc,self.p,self.media,self.vlc
         self.proc=self.p=self.media=None
+        self.raw_size=None;self.applied_lens=None
         if not (proc or p or m):return
         def cleanup():
             try:
@@ -367,6 +403,7 @@ class CameraRunner:
         # Keep the decoder, ports, authentication and API alive between attempts.
         p,m,vlc=self.p,self.media,self.vlc
         self.p=self.media=None
+        self.raw_size=None;self.applied_lens=None
         if p or m:
             self.player_cleanup=threading.Thread(target=vlc.close_player,args=(p,m),daemon=True)
             self.player_cleanup.start()
@@ -376,18 +413,57 @@ class CameraRunner:
         self.status(f"Video retry {delay}s (decoder kept)")
     def retry(self, reason):
         self.log(reason)
-        self.stop(); self.failures=min(self.failures+1,6);self.live_since=None
+        self.stop();self.failures=min(self.failures+1,QUICK_FAILURE_LIMIT);self.live_since=None
         self.stream_ready_at=0;self.playback_failures=0
-        delay=min(30,2**self.failures)
+        delay=retry_delay(self.failures)
         self.next_attempt=time.monotonic()+delay
-        self.status(reason+f" / retry {delay}s")
+        self.offline_reason={"Check device login":"Check device login", "Cloud login unavailable":"Offline (cloud login)", "Camera login unavailable":"Offline (login)"}.get(reason,"Offline")
+        self.status(self.offline_reason)
+        self.show_retry_countdown(time.monotonic())
+        self.log(f"Next connection attempt in {retry_countdown(delay)}")
+    def show_retry_countdown(self,now):
+        if not self.offline_reason:return
+        remaining=retry_countdown(self.next_attempt-now)
+        self.label.configure(text=f"{self.offline_reason} · {remaining}",fg=WARN)
+        self.placeholder.configure(text=f"{self.offline_reason}\nNext check in {remaining}")
+        self.placeholder.place(relx=.5,rely=.5,anchor="center")
+    def request_retry(self,now):
+        if not self.enabled or not self.owner.ready or self.proc is not None:return False
+        self.failures=0;self.next_attempt=now
+        self.offline_reason="";self.status("Connecting soon")
+        return True
+    def apply_lens_view(self):
+        if not self.p or lens_layout(self.cam)!="dual_stacked":return "Waiting for video"
+        if self.applied_lens==self.lens_view:return ""
+        if not self.vlc.has_crop_support:
+            requested=self.lens_view
+            self.lens_view="both";self.applied_lens="both"
+            return "" if requested=="both" else "This VLC build does not support lens cropping"
+        lib=self.vlc.lib
+        if self.raw_size is None:
+            width,height=C.c_uint(),C.c_uint()
+            if lib.libvlc_video_get_size(self.p,0,C.byref(width),C.byref(height))!=0 or not width.value or not height.value:
+                return "Waiting for video size"
+            self.raw_size=(width.value,height.value)
+            self.log(f"Dual-lens stream size: {width.value}x{height.value}")
+        try:geometry=crop_geometry(self.lens_view,*self.raw_size)
+        except ValueError as exc:
+            self.lens_view="both";self.applied_lens="both"
+            lib.libvlc_video_set_crop_geometry(self.p,None)
+            self.log(str(exc))
+            return "Decoder returned a non-stacked stream; both view retained"
+        lib.libvlc_video_set_crop_geometry(self.p,geometry)
+        self.applied_lens=self.lens_view
+        return ""
     def tick(self, now):
         if not self.enabled or self.stopping():return
         if not self.owner.ready:
             self.status("Setup required"); return
         if not self.proc:
-            if now<self.next_attempt:return
+            if now<self.next_attempt:
+                self.show_retry_countdown(now);return
             try:
+                self.offline_reason="";self.auth_error=""
                 self.rtsp,self.http=available_ports(2)
                 self.decoder_started=now;self.stream_ready_at=0;self.next_playback=now;self.playback_failures=0
                 self.proc=subprocess.Popen(command(self.owner.data["decoder"],self.cam,self.rtsp,self.http),
@@ -402,7 +478,8 @@ class CameraRunner:
             return
         if self.proc.poll() is not None:
             code=self.proc.returncode
-            self.retry(f"Disconnected (decoder {code})" if code==0 else f"Decoder exited ({code})"); return
+            self.log(f"Decoder process ended (exit code {code}).")
+            self.retry(self.auth_error or ("Camera unavailable" if code==0 else "Decoder stopped"));return
         if not self.p:
             if now<self.next_playback:return
             if not self.playback_ready(now):
@@ -411,6 +488,7 @@ class CameraRunner:
                 try:
                     self.placeholder.place_forget()
                     self.p,self.media=self.owner.vlc.make_player(self.video.winfo_id(),self.cam,self.rtsp)
+                    self.raw_size=None;self.applied_lens=None
                     self.since=now; self.last_frame=now
                     self.status("Buffering"); self.owner.sync_audio()
                 except Exception as exc:
@@ -434,6 +512,10 @@ class CameraRunner:
             if now-self.last_frame>connection_waits(self.cam)[2]:
                 self.retry_player("Stream stalled",now);return
             self.status("Live" if self.last_decoded or not have_stats else "Buffering")
+            if self.state=="Live" and lens_layout(self.cam)=="dual_stacked":
+                message=self.apply_lens_view()
+                if message and not message.startswith("Waiting") and self.owner.selected==self.index:
+                    self.owner.feedback.configure(text=message,fg=WARN)
             if self.live_since is not None and now-self.live_since>=30 and now-self.last_frame<10:
                 self.failures=0;self.playback_failures=0
         elif state in (5,6,7) or now-self.since>connection_waits(self.cam)[2]:
@@ -510,13 +592,15 @@ class Hotkey(threading.Thread):
 class App:
     def __init__(self,root,stop_event=None):
         self.stop_event=stop_event; self.applying=False; self.control_seq=0
-        self.root=root; self.events=queue.Queue(); self.hidden=False; self.hotkey_ok=False
+        self.root=root; self.events=queue.Queue(); self.hidden=False; self.hotkey_ok=None
+        self.window_generation=0;self.minimizing=False
         self.selected=0; self.single=False; self.audio=False; self.volume=65; self.runners=[]; self.vlc=None
         self.dialog=None; self.ready=False; self.generation=0; self.closing=False
         self.root.title(APP); self.root.configure(bg=BG); self.root.protocol("WM_DELETE_WINDOW",self.quit)
         self.root.geometry("1100x700"); self.root.attributes("-fullscreen",True)
         self.root.bind("<Escape>",lambda e:self.toggle() if not self.dialog else None)
-        self.root.bind("<F9>",lambda e:self.toggle() if not self.hotkey_ok and not self.dialog else None)
+        self.root.bind("<F9>",lambda e:self.toggle() if self.hotkey_ok is False and not self.dialog else None)
+        self.root.bind("<Map>",self.window_mapped,add="+")
         self.root.bind("<F11>",lambda e:self.toggle_single() if not self.dialog else None)
         for n in range(1,10):
             self.root.bind(str(n),lambda e,n=n:self.select(n-1) if not self.dialog else None)
@@ -559,6 +643,8 @@ class App:
         tools_row=tk.Frame(bottom,bg=PANEL);tools_row.pack(fill="x",pady=2)
         self.button(tools_row,"Settings",self.settings,padx=4,pady=5).pack(side="left",fill="x",expand=True,padx=(0,2))
         self.button(tools_row,"Diagnostics",self.show_diagnostics,padx=4,pady=5).pack(side="left",fill="x",expand=True,padx=(2,0))
+        self.retry_btn=self.button(bottom,"Retry selected camera",self.retry_selected,pady=4)
+        self.retry_btn.pack(fill="x",pady=(2,1))
         self.hotkey_label=tk.Label(bottom,text="F9  Windows / CCTV\nF11  Single / grid    |    1–9  Select\nAlt + F4  Exit app",bg=PANEL,fg=MUTED,
                                   font=("Segoe UI",9),justify="left",anchor="w")
         self.hotkey_label.pack(fill="x",pady=3)
@@ -570,7 +656,13 @@ class App:
         self.grid_btn.pack(fill="x",padx=12,pady=(5,2))
         # Keep selection, feedback and hotkeys outside the scrolling controls.
         # Even on a short monitor every control remains reachable.
+        self.lens_row=tk.Frame(self.side,bg=PANEL)
+        self.lens_buttons={}
+        for view,title in (("both","Both"),("top","Top"),("bottom","Bottom")):
+            b=self.button(self.lens_row,title,lambda view=view:self.select_lens(view),padx=3,pady=4)
+            b.pack(side="left",fill="x",expand=True,padx=2);self.lens_buttons[view]=b
         control_host=tk.Frame(self.side,bg=PANEL);control_host.pack(fill="both",expand=True)
+        self.control_host=control_host
         control_canvas=tk.Canvas(control_host,bg=PANEL,highlightthickness=0,bd=0)
         control_scroll=ttk.Scrollbar(control_host,orient="vertical",command=control_canvas.yview)
         control_canvas.configure(yscrollcommand=control_scroll.set)
@@ -688,6 +780,35 @@ class App:
         self.grid_btn.configure(text="Back to grid  [F11]" if self.single else "Single camera  [F11]",
                                 bg=ACCENT if self.single else "#303a46")
         self.selected_label.configure(text=f"Selected: {self.selected+1} · {self.runners[self.selected].cam['name']}")
+        self.update_lens_buttons()
+    def update_lens_buttons(self):
+        if not self.runners:return
+        r=self.runners[self.selected]
+        if lens_layout(r.cam)!="dual_stacked":
+            self.lens_row.pack_forget();return
+        if not self.lens_row.winfo_manager():
+            self.lens_row.pack(fill="x",padx=10,pady=3,before=self.control_host)
+        for view,b in self.lens_buttons.items():
+            b.configure(bg=ACCENT if view==r.lens_view else "#303a46")
+    def select_lens(self,view):
+        if self.closing or self.applying or not self.runners:return
+        r=self.runners[self.selected]
+        if lens_layout(r.cam)!="dual_stacked":return
+        r.lens_view=view;r.applied_lens=None
+        message=r.apply_lens_view()
+        self.feedback.configure(text=message or ("View: both lenses" if view=="both" else f"View: {view.title()} lens"),fg=GOOD if not message else WARN)
+        self.update_lens_buttons()
+    def retry_selected(self):
+        if self.closing or self.applying or not self.runners:return
+        r=self.runners[self.selected]
+        if r.request_retry(time.monotonic()):
+            self.feedback.configure(text=f"Camera {r.index+1}: retry requested",fg=GOOD)
+        elif not r.enabled:
+            self.feedback.configure(text="Configure this camera first",fg=WARN)
+        elif not self.ready:
+            self.feedback.configure(text="Check decoder and VLC settings",fg=WARN)
+        else:
+            self.feedback.configure(text="Camera is already connected or connecting",fg=MUTED)
     def select(self,i):
         if self.closing or self.applying or not 0<=i<len(self.runners):return
         changed=i!=self.selected;self.selected=i
@@ -765,6 +886,7 @@ class App:
         if not self.applying:
             for r in self.runners:r.tick(now)
         self.sync_audio()
+        self.update_lens_buttons()
         count=sum(r.state=="Live" for r in self.runners)
         self.summary.configure(text=f"{count}/{len(self.runners)} live")
         self.clock.configure(text=time.strftime("%H:%M:%S"))
@@ -787,23 +909,49 @@ class App:
                 if gen==self.generation and i==self.selected and seq==self.control_seq:
                     self.feedback.configure(text=result,fg=GOOD if ok else WARN)
         self.root.after(100,self.poll)
+    def window_mapped(self,event):
+        # Windows taskbar clicks also restore the wall. Ignore mapping events
+        # caused by removing fullscreen as part of our own minimize.
+        if (event.widget is self.root and self.hidden and not self.minimizing
+            and not self.closing and self.root.state() in ("normal","zoomed")):
+            self.restore_wall()
+    def restore_wall(self):
+        if self.closing:return
+        self.hidden=False;self.window_generation+=1;token=self.window_generation
+        # Tk and Windows update the window style asynchronously. First get a
+        # normal visible window, then restore fullscreen on the next event turn.
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.attributes("-topmost",True)
+        self.root.lift()
+        self.root.after(100,lambda:self.finish_restore(token))
+    def finish_restore(self,token):
+        if self.closing or self.hidden or token!=self.window_generation:return
+        self.root.deiconify()
+        self.root.attributes("-fullscreen",True)
+        self.root.update_idletasks()
+        self.root.lift()
+        self.root.focus_force()
+        self.sync_audio()
+        def release_topmost():
+            if not self.closing and token==self.window_generation:
+                self.root.attributes("-topmost",False)
+        self.root.after(250,release_topmost)
     def toggle(self):
         if self.closing:return
         if self.dialog and self.dialog.winfo_exists():return
-        if self.hidden:
-            self.hidden=False
-            self.root.unbind("<Map>")
-            self.root.deiconify();self.root.attributes("-fullscreen",True)
-            self.root.lift();self.root.focus_force();self.sync_audio()
+        if self.hidden or self.root.state()=="iconic":
+            self.restore_wall()
         else:
-            self.hidden=True;self.sync_audio()
-            self.root.attributes("-fullscreen",False);self.root.iconify()
-            # The taskbar is also a recovery path even when F9 is registered.
-            def resume(e):
-                if e.widget is self.root and self.hidden and not self.closing:
-                    self.root.unbind("<Map>");self.hidden=False
-                    self.root.attributes("-fullscreen",True);self.sync_audio()
-            self.root.bind("<Map>",resume)
+            self.hidden=True;self.window_generation+=1;self.minimizing=True
+            self.sync_audio()
+            try:
+                self.root.attributes("-topmost",False)
+                self.root.attributes("-fullscreen",False)
+                self.root.update_idletasks()
+                self.root.iconify()
+            finally:
+                self.minimizing=False
     def settings(self):
         if self.closing or self.applying:return
         if self.dialog and self.dialog.winfo_exists():self.dialog.lift();return
@@ -837,40 +985,52 @@ class App:
         lb.pack(fill="both",expand=True)
         side_buttons=tk.Frame(left,bg=PANEL);side_buttons.pack(fill="x",pady=5)
         form=tk.Frame(center,bg=PANEL);form.pack(side="left",fill="both",expand=True)
-        keys=[("name","Display name"),("source","Connection mode"),("id","Device ID"),
-              ("ip","Local IP address (LAN only)"),("username","Device username"),("password","Device password")]
+        keys=[("name","Display name"),("source","Connection mode"),("lens_layout","Video layout"),
+              ("id","Device ID"),("ip","Local IP (LAN only)"),("username","Device username"),
+              ("password","Device password")]
         vars={k:tk.StringVar() for k,_ in keys}
         entries={}
-        for k,label in keys:
-            tk.Label(form,text=label,anchor="w",bg=PANEL,fg=MUTED,font=("Segoe UI",10)).pack(fill="x",pady=(4,1))
+        form.grid_columnconfigure(1,weight=1)
+        for n,(k,label) in enumerate(keys):
+            tk.Label(form,text=label,anchor="w",bg=PANEL,fg=MUTED,font=("Segoe UI",10)).grid(row=n,column=0,sticky="w",padx=(0,8),pady=6)
             if k=="source":
                 entry=ttk.Combobox(form,textvariable=vars[k],values=("LAN","Cloud"),state="readonly")
+            elif k=="lens_layout":
+                entry=ttk.Combobox(form,textvariable=vars[k],values=("Single / normal","Dual lenses (stacked)"),state="readonly")
             else:
                 entry=ttk.Entry(form,textvariable=vars[k],show="*" if k=="password" else "")
-            entry.pack(fill="x");entries[k]=entry
-        help_label=tk.Label(form,text="",bg=PANEL,fg=MUTED,anchor="w",justify="left",wraplength=370)
-        help_label.pack(fill="x",pady=6)
+            entry.grid(row=n,column=1,sticky="ew",pady=6);entries[k]=entry
+        show_password=tk.BooleanVar(value=False)
+        def mask_password():
+            entries["password"].configure(show="" if show_password.get() else "*")
+        tk.Checkbutton(form,text="Show password",variable=show_password,command=mask_password,
+                       bg=PANEL,fg=FG,selectcolor=BG,activebackground=PANEL,activeforeground=FG).grid(row=len(keys),column=1,sticky="w")
+        help_label=tk.Label(form,text="",bg=PANEL,fg=MUTED,anchor="w",justify="left",wraplength=410)
+        help_label.grid(row=len(keys)+1,column=0,columnspan=2,sticky="ew",pady=6)
         def sync_mode(*_):
             cloud=vars["source"].get()=="Cloud"
             entries["ip"].configure(state="disabled" if cloud else "normal")
-            help_label.configure(text=("Cloud uses V380's relay over the internet. IP is not needed."
+            help_label.configure(text=("Cloud uses V380's relay; IP is not needed."
                 if cloud else "LAN uses the camera's local IP address.")+
-                "\nUse device credentials, not the V380 account. Leave ID and password empty for unused slots.")
+                "\nUse device credentials, not the V380 account. Dual lenses requires a vertically combined stream. Leave ID/password and LAN IP blank for unused slots.")
         vars["source"].trace_add("write",sync_mode)
         current=[None]
         def stash():
             if current[0] is not None and current[0]<len(work):
                 work[current[0]]={k:v.get() for k,v in vars.items()}
                 work[current[0]]["source"]=work[current[0]]["source"].lower()
+                work[current[0]]["lens_layout"]="dual_stacked" if vars["lens_layout"].get()=="Dual lenses (stacked)" else "single"
         def refresh(i):
             lb.delete(0,"end")
             for j,c in enumerate(work):
                 suffix=" · Cloud" if connection_source(c)=="cloud" else ""
                 lb.insert("end",f"{j+1}. {c['name']}{suffix}")
             lb.selection_set(i);lb.activate(i);current[0]=i
+            show_password.set(False);mask_password()
             for k,v in vars.items():
-                v.set(("Cloud" if connection_source(work[i])=="cloud" else "LAN")
-                      if k=="source" else work[i].get(k,""))
+                if k=="source":v.set("Cloud" if connection_source(work[i])=="cloud" else "LAN")
+                elif k=="lens_layout":v.set("Dual lenses (stacked)" if lens_layout(work[i])=="dual_stacked" else "Single / normal")
+                else:v.set(work[i].get(k,""))
         def selected(e):
             val=lb.curselection()
             if val and val[0]!=current[0]:
