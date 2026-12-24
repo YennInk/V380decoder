@@ -9,7 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 from embedded_browser import EmbeddedBrowser, HOME as BROWSER_HOME
 
 APP = "V380 CCTV Wall"
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 BASE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "V380CCTV"
 CONFIG = BASE / "settings.json"
 VIEW_CONFIG = BASE / "view.json"
@@ -824,6 +824,8 @@ class App:
         self.button(header,"Windows  [F9]",self.toggle,bg=ACCENT,pady=5).pack(side="right")
         self.browser_btn=self.button(header,"Open browser",self.toggle_browser,pady=5)
         self.browser_btn.pack(side="right",padx=5)
+        self.grid_btn=self.button(header,"Full screen  [F]",self.fullscreen_key,pady=5)
+        self.grid_btn.pack(side="right",padx=5)
         body=tk.Frame(self.root,bg=BG);body.pack(fill="both",expand=True)
         self.side=tk.Frame(body,bg=PANEL,width=250)
         self.side.pack(side="right",fill="y",padx=(4,0));self.side.pack_propagate(False)
@@ -878,8 +880,6 @@ class App:
         self.number_host=tk.Frame(self.side,bg=PANEL);self.number_host.pack(fill="x",padx=12)
         self.selected_label=tk.Label(self.side,text="",bg=PANEL,fg=FG,font=("Segoe UI",11,"bold"),wraplength=220,anchor="w")
         self.selected_label.pack(fill="x",padx=12,pady=(4,0))
-        self.grid_btn=self.button(self.side,"Full screen  [F]",self.fullscreen_key,pady=6)
-        self.grid_btn.pack(fill="x",padx=12,pady=(5,2))
         # Keep selection, feedback and hotkeys outside the scrolling controls.
         # Even on a short monitor every control remains reachable.
         self.lens_row=tk.Frame(self.side,bg=PANEL)
