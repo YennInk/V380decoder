@@ -484,6 +484,37 @@ class Tests(unittest.TestCase):
         app.fullscreen_key();app.toggle_single.assert_called_once()
         app.grid_view.open_browser();app.browser_focus=True
         app.fullscreen_key();app.toggle_browser_full.assert_called_once()
+    def test_sidebar_fullscreen_button_follows_selected_tile(self):
+        app=cctv.App.__new__(cctv.App)
+        app.root=Mock();app.volume=65
+        app.runners=[Mock() for _ in range(4)]
+        for r in app.runners:r.enabled=True;r.state="Live"
+        app.grid_view=cctv.ViewGrid(4,4);app.grid_view.open_browser()
+        app.closing=False;app.applying=False;app.selected=2;app.single=False;app.control_seq=0
+        app.browser_focus=False;app.browser_full=False
+        app.update_selection=Mock();app.render=Mock();app.sync_audio=Mock()
+        def fake_button(parent,**options):
+            button=Mock()
+            button.invoke.side_effect=options["command"]
+            return button
+        # Build the actual widgets with mocked Tk: invoke the sidebar button,
+        # rather than only testing the keyboard dispatch method.
+        with patch.object(cctv,"tk") as tk,patch.object(cctv,"ttk"):
+            tk.Button.side_effect=fake_button
+            app.build()
+        app.select_number(3) # browser is 4, previously selected camera is 3
+        self.assertTrue(app.browser_focus)
+        app.grid_btn.invoke()
+        self.assertTrue(app.browser_full);self.assertFalse(app.single)
+        self.assertEqual(app.selected,2)
+        app.browser_full_btn.invoke()
+        self.assertFalse(app.browser_full);self.assertTrue(app.browser_focus)
+        app.select_number(4) # former camera 4 is now number 5
+        app.grid_btn.invoke()
+        self.assertTrue(app.single);self.assertFalse(app.browser_full)
+        self.assertEqual(app.selected,3)
+        app.grid_btn.invoke()
+        self.assertFalse(app.single);self.assertFalse(app.browser_full)
     def test_camera_key_preserves_browser_slot(self):
         app=cctv.App.__new__(cctv.App)
         app.runners=[Mock() for _ in range(5)]
