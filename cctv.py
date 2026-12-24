@@ -8,15 +8,18 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP = "V380 CCTV Wall"
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 BASE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "V380CCTV"
 CONFIG = BASE / "settings.json"
+VIEW_CONFIG = BASE / "view.json"
 BG, PANEL, TILE, BORDER = "#101419", "#1a2028", "#090d11", "#323d49"
 FG, MUTED, ACCENT, GOOD, WARN = "#e9eef4", "#a2afbf", "#308779", "#61c9a7", "#e5b475"
 HOTKEY = "F9"
 OFFLINE_RETRY_SECONDS = 15*60
 QUICK_FAILURE_LIMIT = 3
 MAX_LAN_IPS = 64
+MAX_VIEW_TILES = 33
+BROWSER_TILE = -1
 SIREN_SECONDS = 5
 SIREN_ON = f"siren/on?seconds={SIREN_SECONDS}"
 SIREN_OFF = "siren/off"
@@ -67,7 +70,7 @@ def legacy_lan_ips(cameras):
     return parse_lan_ips([c.get("ip","") for c in cameras if connection_source(c)=="lan"])
 
 def fresh():
-    return dict(decoder="", vlc="", startup=True, lan_ips=[], cameras=[blank(i) for i in range(1, 5)])
+    return dict(decoder="", vlc="", startup=True, lan_ips=[], view_count=4, cameras=[blank(i) for i in range(1, 5)])
 
 def configured(cam,lan_ips=None):
     source=connection_source(cam)
@@ -154,6 +157,223 @@ def layout(n):
     cols = max(1, math.ceil(math.sqrt(n)))
     return cols, max(1, math.ceil(n / cols))
 
+def view_count(value):
+    try:return max(1,min(MAX_VIEW_TILES,int(value)))
+    except (ValueError,TypeError):return 4
+
+def load_view_preference(default=4):
+    try:return view_count(json.loads(VIEW_CONFIG.read_text(encoding="utf-8"))["view_count"])
+    except (OSError,ValueError,TypeError,KeyError):return view_count(default)
+
+def save_view_preference(total):
+    # A grid-size change must not rewrite or re-encrypt camera credentials.
+    BASE.mkdir(parents=True,exist_ok=True)
+    tmp=VIEW_CONFIG.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"view_count":view_count(total)}),encoding="utf-8")
+    os.replace(tmp,VIEW_CONFIG)
+
+class ViewGrid:
+    """Independent visible slots; browser is a pinned item, not a camera."""
+    def __init__(self,camera_count,total=4):
+        self.camera_count=camera_count
+        self.slots=self.initial_slots(view_count(total))
+        self.displaced=None
+        self.auto_added=False
+    def initial_slots(self,total):
+        return [i if i<self.camera_count else None for i in range(total)]
+    def choose_browser_slot(self,unavailable):
+        for i,v in enumerate(self.slots):
+            if v is None:return i
+        for i,v in enumerate(self.slots):
+            if v in unavailable:return i
+        return None
+    def open_browser(self,unavailable=()):
+        if BROWSER_TILE in self.slots:return
+        pos=self.choose_browser_slot(unavailable)
+        self.auto_added=pos is None and len(self.slots)<MAX_VIEW_TILES
+        if self.auto_added:self.slots.append(BROWSER_TILE);self.displaced=None
+        else:
+            if pos is None:pos=len(self.slots)-1
+            self.displaced=self.slots[pos];self.slots[pos]=BROWSER_TILE
+    def absorb_unused(self,unavailable=()):
+        if not self.auto_added or BROWSER_TILE not in self.slots:return False
+        pos=self.choose_browser_slot(unavailable)
+        if pos is None:return False
+        old_browser=self.slots.index(BROWSER_TILE)
+        self.displaced=self.slots[pos];self.slots[pos]=BROWSER_TILE
+        self.slots.pop(old_browser);self.auto_added=False
+        return True
+    def close_browser(self):
+        if BROWSER_TILE not in self.slots:return
+        pos=self.slots.index(BROWSER_TILE)
+        if self.auto_added and len(self.slots)>1:self.slots.pop(pos)
+        else:
+            hidden=[i for i in range(self.camera_count) if i not in self.slots]
+            self.slots[pos]=self.displaced if self.displaced in hidden else (hidden[0] if hidden else None)
+        self.auto_added=False;self.displaced=None
+    def resize(self,total,unavailable=()):
+        opened=BROWSER_TILE in self.slots
+        self.slots=self.initial_slots(view_count(total))
+        self.auto_added=False;self.displaced=None
+        if opened:
+            pos=self.choose_browser_slot(unavailable)
+            if pos is None:pos=len(self.slots)-1
+            self.displaced=self.slots[pos];self.slots[pos]=BROWSER_TILE
+    def select(self,camera,unavailable=()):
+        if not 0<=camera<self.camera_count or camera in self.slots:return False
+        # Never displace a browser tile, even if its underlying camera recovers.
+        candidates=[i for i,v in enumerate(self.slots) if v!=BROWSER_TILE]
+        if not candidates:
+            self.slots.append(camera)
+        else:
+            available=[i for i in candidates if self.slots[i] is None or self.slots[i] in unavailable]
+            self.slots[(available or candidates)[-1]]=camera
+        return True
+
+def grid_cells(slots):
+    """A five-or-more tile browser layout reserves half the width for Chrome."""
+    if BROWSER_TILE in slots and len(slots)>=5:
+        others=[(i,v) for i,v in enumerate(slots) if v!=BROWSER_TILE]
+        cols,rows=layout(len(others))
+        # Chrome gets a full-height column as wide as the combined camera columns.
+        cells=[(slots.index(BROWSER_TILE),0,0,rows,1)]
+        for j,(i,_) in enumerate(others):cells.append((i,j//cols,1+j%cols,1,1))
+        return [cols]+[1]*cols,[1]*rows,cells
+    cols,rows=layout(len(slots))
+    return [1]*cols,[1]*rows,[(i,i//cols,i%cols,1,1) for i in range(len(slots))]
+
+def find_chrome():
+    candidates=[]
+    if os.name=="nt":
+        import winreg
+        for hive in (winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE):
+            for flags in (winreg.KEY_READ,winreg.KEY_READ|winreg.KEY_WOW64_64KEY,winreg.KEY_READ|winreg.KEY_WOW64_32KEY):
+                try:
+                    with winreg.OpenKey(hive,r"Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",0,flags) as key:
+                        candidates.append(Path(winreg.QueryValue(key,None).strip('"')))
+                except OSError:pass
+    for env in ("ProgramFiles","ProgramFiles(x86)","LOCALAPPDATA"):
+        if os.environ.get(env):candidates.append(Path(os.environ[env])/"Google"/"Chrome"/"Application"/"chrome.exe")
+    return next((str(p) for p in candidates if p.is_file()),"")
+
+def chrome_command(exe,profile):
+    return [str(exe),"--user-data-dir="+str(profile),"--no-first-run","--no-default-browser-check",
+            "--disable-background-mode","--new-window","chrome://newtab/"]
+
+class ChromeDock:
+    """Dock one dedicated, real Chrome top-level window over its Tk tile.
+    Never enumerate/modify unrelated Chrome windows. No debugging ports, extensions,
+    browser automation, or access to the user's existing Chrome profile.
+    """
+    def __init__(self):
+        self.proc=None;self.hwnd=None;self.deadline=0;self.last_rect=None
+        self.visible=False;self.u=None;self.positioned_at=0;self.rejected_rect=None
+    def _api(self):
+        if self.u:return self.u
+        u=C.WinDLL("user32",use_last_error=True)
+        H=W.HWND;I=C.c_int;B=W.BOOL;D=W.DWORD
+        self.enum_cb=C.WINFUNCTYPE(B,H,W.LPARAM)
+        funcs={"EnumWindows":(B,[self.enum_cb,W.LPARAM]),
+            "GetWindowThreadProcessId":(D,[H,C.POINTER(D)]),"GetClassNameW":(I,[H,W.LPWSTR,I]),
+            "IsWindow":(B,[H]),"IsWindowVisible":(B,[H]),"GetAncestor":(H,[H,C.c_uint]),
+            "SetWindowLongPtrW":(C.c_ssize_t,[H,I,C.c_ssize_t]),
+            "GetWindowLongPtrW":(C.c_ssize_t,[H,I]),
+            "GetWindowRect":(B,[H,C.POINTER(W.RECT)]),
+            "SetWindowPos":(B,[H,H,I,I,I,I,C.c_uint]),
+            "ShowWindowAsync":(B,[H,I]),"IsIconic":(B,[H]),"IsZoomed":(B,[H]),
+            "PostMessageW":(B,[H,C.c_uint,W.WPARAM,W.LPARAM])}
+        for name,(restype,argtypes) in funcs.items():
+            f=getattr(u,name);f.restype=restype;f.argtypes=argtypes
+        self.u=u;return u
+    def windows(self):
+        if not self.proc or self.proc.poll() is not None:return []
+        u=self._api();result=[]
+        @self.enum_cb
+        def collect(hwnd,_):
+            pid=W.DWORD()
+            u.GetWindowThreadProcessId(hwnd,C.byref(pid))
+            if pid.value==self.proc.pid:
+                name=C.create_unicode_buffer(128)
+                u.GetClassNameW(hwnd,name,len(name))
+                if name.value=="Chrome_WidgetWin_1" and u.IsWindowVisible(hwnd):result.append(hwnd)
+            return True
+        u.EnumWindows(collect,0)
+        return result
+    def owns(self,hwnd):
+        if not self.proc or self.proc.poll() is not None or not hwnd:return False
+        u=self._api();pid=W.DWORD()
+        return bool(u.IsWindow(hwnd) and u.GetWindowThreadProcessId(hwnd,C.byref(pid)) and pid.value==self.proc.pid)
+    def start(self):
+        exe=find_chrome()
+        if not exe:raise RuntimeError("Google Chrome is not installed. Install Chrome and try again.")
+        self._api()
+        self.proc=subprocess.Popen(chrome_command(exe,BASE/"chrome-profile"),stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        self.deadline=time.monotonic()+20
+        self.hwnd=None;self.last_rect=None;self.visible=False;self.rejected_rect=None
+    def attach(self,root,hwnd):
+        u=self._api()
+        owner=u.GetAncestor(root.winfo_id(),2) # GA_ROOT: Tk wrapper's top-level HWND.
+        if not owner or not self.owns(hwnd):raise RuntimeError("Chrome window could not be identified.")
+        C.set_last_error(0)
+        u.SetWindowLongPtrW(hwnd,-8,owner)  # GWLP_HWNDPARENT: owner, not cross-process child parenting.
+        if u.GetWindowLongPtrW(hwnd,-8)!=owner:
+            raise RuntimeError("Windows refused to dock the Chrome window.")
+        self.hwnd=hwnd
+    def hide(self):
+        if self.hwnd and self.owns(self.hwnd):
+            self._api().ShowWindowAsync(self.hwnd,0)
+        self.visible=False
+    def sync(self,root,host,show):
+        """Return a status: opening, visible, hidden, closed, or an error."""
+        if self.proc is None:return "closed"
+        if not self.hwnd:
+            if self.proc.poll() is not None:return "Chrome closed during launch. Close any previous CCTV Chrome window and retry."
+            windows=self.windows()
+            if windows:
+                self.attach(root,windows[0])
+            elif time.monotonic()>=self.deadline:return "Chrome did not open a dockable window."
+            else:return "opening"
+        if not self.owns(self.hwnd):return "closed"
+        if not show or not host.winfo_ismapped():
+            if self.visible or self._api().IsWindowVisible(self.hwnd):self.hide()
+            return "hidden"
+        x,y,w,h=host.winfo_rootx(),host.winfo_rooty(),host.winfo_width(),host.winfo_height()
+        if w<240 or h<160:
+            self.hide();return "small"
+        u=self._api();rect=W.RECT()
+        if u.IsIconic(self.hwnd) or u.IsZoomed(self.hwnd):u.ShowWindowAsync(self.hwnd,9) # SW_RESTORE
+        u.GetWindowRect(self.hwnd,C.byref(rect))
+        bounds=(rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top)
+        target=(x,y,w,h);now=time.monotonic()
+        if self.rejected_rect==target:return "small"
+        # Some Chrome builds enforce a minimum window width. Never leave an
+        # oversized browser covering neighbouring cameras; use full view instead.
+        if self.visible and self.last_rect==target and now-self.positioned_at>.7:
+            if bounds[2]>w+8 or bounds[3]>h+8:
+                self.hide();self.rejected_rect=target;return "small"
+        if self.last_rect!=target or not self.visible or (bounds!=target and now-self.positioned_at>.7):
+            self.rejected_rect=None
+            # ASYNCWINDOWPOS prevents a hung Chrome UI from blocking the wall.
+            if not u.SetWindowPos(self.hwnd,None,x,y,w,h,0x0010|0x0200|0x0004|0x0040|0x4000):
+                self.hide();return "Could not position Chrome in the tile."
+            self.positioned_at=now
+        self.last_rect=target;self.visible=True
+        return "visible"
+    def close(self):
+        proc=self.proc
+        if proc is None:return
+        # Close only windows of the isolated instance launched by us.
+        self.hide()
+        handles=self.windows()
+        if self.hwnd and self.owns(self.hwnd) and self.hwnd not in handles:handles.append(self.hwnd)
+        for hwnd in handles:
+            if self.owns(hwnd):self._api().PostMessageW(hwnd,0x0010,0,0)  # WM_CLOSE
+        if not handles and proc.poll() is None:
+            try:proc.terminate()
+            except OSError:pass
+        self.proc=None;self.hwnd=None;self.visible=False;self.last_rect=None
+
 class DATA_BLOB(C.Structure):
     _fields_ = [("cbData", W.DWORD), ("pbData", C.POINTER(C.c_ubyte))]
 
@@ -183,6 +403,7 @@ def load_config():
         blob=cam.pop("password_dpapi","")
         cam["password"]=crypt(base64.b64decode(blob),True).decode("utf-8") if blob else ""
     data["lan_ips"]=parse_lan_ips(data["lan_ips"]) if "lan_ips" in data else legacy_lan_ips(data["cameras"])
+    data["view_count"]=view_count(data.get("view_count",4))
     return data
 
 def save_config(data):
@@ -689,18 +910,22 @@ class App:
         self.window_generation=0;self.minimizing=False
         self.selected=0; self.single=False; self.audio=False; self.volume=65; self.runners=[]; self.vlc=None
         self.dialog=None; self.ready=False; self.generation=0; self.closing=False
+        self.grid_view=None;self.browser_dock=ChromeDock();self.browser_full=False;self.browser_focus=False;self.empty_tiles=[]
         self.root.title(APP); self.root.configure(bg=BG); self.root.protocol("WM_DELETE_WINDOW",self.quit)
         self.root.geometry("1100x700"); self.root.attributes("-fullscreen",True)
         self.root.bind("<Escape>",lambda e:self.toggle() if not self.dialog else None)
         self.root.bind("<F9>",lambda e:self.toggle() if self.hotkey_ok is False and not self.dialog else None)
         self.root.bind("<Map>",self.window_mapped,add="+")
-        self.root.bind("<F11>",lambda e:self.toggle_single() if not self.dialog else None)
+        self.root.bind("<KeyPress-f>",lambda e:self.fullscreen_key() if not self.dialog else None)
+        self.root.bind("<KeyPress-F>",lambda e:self.fullscreen_key() if not self.dialog else None)
+        self.root.bind("<F11>",lambda e:self.fullscreen_key() if not self.dialog else None)
         for n in range(1,10):
             self.root.bind(str(n),lambda e,n=n:self.select(n-1) if not self.dialog else None)
         try:self.data=load_config()
         except Exception:
             self.data=fresh()
             messagebox.showwarning(APP,"Saved settings could not be read. Existing file is preserved until you explicitly save new settings.")
+        self.data["view_count"]=load_view_preference(self.data.get("view_count",4))
         if not self.data.get("decoder"): self.data["decoder"]=find_decoder()
         self.build()
         self.hotkey=Hotkey(self.events); self.hotkey.start()
@@ -724,10 +949,26 @@ class App:
         self.clock.pack(side="right",padx=14)
         self.button(header,"Exit app",self.quit,bg="#8b3d45",pady=5).pack(side="right",padx=8)
         self.button(header,"Windows  [F9]",self.toggle,bg=ACCENT,pady=5).pack(side="right")
+        self.chrome_btn=self.button(header,"Open Chrome",self.toggle_browser,pady=5)
+        self.chrome_btn.pack(side="right",padx=5)
         body=tk.Frame(self.root,bg=BG);body.pack(fill="both",expand=True)
         self.side=tk.Frame(body,bg=PANEL,width=250)
         self.side.pack(side="right",fill="y",padx=(4,0));self.side.pack_propagate(False)
         self.area=tk.Frame(body,bg=BG);self.area.pack(side="left",fill="both",expand=True,padx=5,pady=5)
+        self.browser_box=tk.Frame(self.area,bg=BORDER,highlightthickness=1,highlightbackground=ACCENT)
+        browser_bar=tk.Frame(self.browser_box,bg=PANEL);browser_bar.pack(fill="x")
+        browser_title=tk.Label(browser_bar,text="Google Chrome",bg=PANEL,fg=FG,font=("Segoe UI",11,"bold"))
+        browser_title.pack(side="left",padx=8,pady=5)
+        browser_title.bind("<Button-1>",lambda e:self.focus_browser())
+        browser_title.bind("<Double-Button-1>",lambda e:self.toggle_browser_full())
+        self.button(browser_bar,"Close",self.close_browser,pady=2,padx=6).pack(side="right",padx=2)
+        self.browser_full_btn=self.button(browser_bar,"Full screen  [F]",self.toggle_browser_full,pady=2,padx=6)
+        self.browser_full_btn.pack(side="right",padx=2)
+        self.browser_host=tk.Frame(self.browser_box,bg=TILE);self.browser_host.pack(fill="both",expand=True)
+        self.browser_placeholder=tk.Label(self.browser_host,text="Opening Chrome…",bg=TILE,fg=MUTED,wraplength=260,
+                                          justify="center",font=("Segoe UI",12))
+        self.browser_placeholder.place(relx=.5,rely=.5,anchor="center")
+
         # Reserve bottom space first: these controls stay visible on shorter monitors.
         bottom=tk.Frame(self.side,bg=PANEL);bottom.pack(side="bottom",fill="x",padx=10,pady=(3,8))
         self.feedback=tk.Label(bottom,text="",bg=PANEL,fg=WARN,font=("Segoe UI",9),wraplength=225,
@@ -738,14 +979,21 @@ class App:
         self.button(tools_row,"Diagnostics",self.show_diagnostics,padx=4,pady=5).pack(side="left",fill="x",expand=True,padx=(2,0))
         self.retry_btn=self.button(bottom,"Retry selected camera",self.retry_selected,pady=4)
         self.retry_btn.pack(fill="x",pady=(2,1))
-        self.hotkey_label=tk.Label(bottom,text="F9  Windows / CCTV\nF11  Single / grid    |    1–9  Select\nAlt + F4  Exit app",bg=PANEL,fg=MUTED,
+        self.hotkey_label=tk.Label(bottom,text="F9  Windows / CCTV\nF  Full screen / grid    |    1–9  Select\nAlt + F4  Exit app",bg=PANEL,fg=MUTED,
                                   font=("Segoe UI",9),justify="left",anchor="w")
         self.hotkey_label.pack(fill="x",pady=3)
+        count_row=tk.Frame(self.side,bg=PANEL);count_row.pack(fill="x",padx=12,pady=(5,1))
+        tk.Label(count_row,text="TOTAL VIEW",bg=PANEL,fg=MUTED,font=("Segoe UI",10,"bold")).pack(side="left")
+        self.view_var=tk.StringVar(value="4")
+        self.view_chooser=ttk.Combobox(count_row,textvariable=self.view_var,values=[str(i) for i in range(1,10)],
+                                       state="readonly",width=5)
+        self.view_chooser.pack(side="right")
+        self.view_chooser.bind("<<ComboboxSelected>>",lambda e:self.set_view_count(self.view_var.get()))
         self.heading(self.side,"SELECT CAMERA  [1–9]")
         self.number_host=tk.Frame(self.side,bg=PANEL);self.number_host.pack(fill="x",padx=12)
         self.selected_label=tk.Label(self.side,text="",bg=PANEL,fg=FG,font=("Segoe UI",11,"bold"),wraplength=220,anchor="w")
         self.selected_label.pack(fill="x",padx=12,pady=(4,0))
-        self.grid_btn=self.button(self.side,"Single camera  [F11]",self.toggle_single,pady=6)
+        self.grid_btn=self.button(self.side,"Single camera  [F]",self.toggle_single,pady=6)
         self.grid_btn.pack(fill="x",padx=12,pady=(5,2))
         # Keep selection, feedback and hotkeys outside the scrolling controls.
         # Even on a short monitor every control remains reachable.
@@ -823,6 +1071,10 @@ class App:
         if self.vlc:
             self.vlc.shutdown();self.vlc=None
         self.data=data;self.lan_pool=LanPool(data["lan_ips"]);self.ready=False;self.selected=0;self.single=False;self.audio=False
+        self.grid_view=ViewGrid(len(data["cameras"]),data.get("view_count",4))
+        self.browser_full=False;self.browser_focus=False
+        if self.browser_dock.proc is not None:
+            self.grid_view.open_browser([i for i,c in enumerate(data["cameras"]) if not configured(c,data["lan_ips"])])
         try:
             if not Path(data["decoder"]).is_file():raise RuntimeError("Select V380Decoder.exe in camera settings.")
             self.vlc=VLC(data.get("vlc",""));self.ready=True
@@ -846,22 +1098,108 @@ class App:
                 values=[f"{i+1}: {r.cam['name']}" for i,r in enumerate(self.runners)],width=14)
             self.more.grid(row=2,columnspan=4,sticky="ew",pady=3)
             self.more.bind("<<ComboboxSelected>>",lambda e:self.select(self.more.current()))
+    def unavailable_cameras(self):
+        return {i for i,r in enumerate(self.runners) if not r.enabled or
+                r.state.startswith(("Offline","Check device login","Setup required"))}
+    def visible_cameras(self):
+        return [v for v in self.grid_view.slots if isinstance(v,int) and v>=0]
+    def keep_selection_visible(self):
+        visible=self.visible_cameras()
+        if visible and self.selected not in visible:
+            self.selected=visible[0];self.control_seq+=1
+    def set_view_count(self,value):
+        if self.closing or self.applying or not self.grid_view:return
+        total=view_count(value)
+        self.grid_view.resize(total,self.unavailable_cameras())
+        self.single=False;self.browser_full=False
+        self.keep_selection_visible()
+        self.data["view_count"]=total
+        try:save_view_preference(total)
+        except Exception:self.feedback.configure(text="View size changed; could not save preference.",fg=WARN)
+        self.render();self.sync_audio()
+    def focus_browser(self):
+        self.browser_focus=True
+        self.root.focus_force()
+        self.browser_box.configure(highlightbackground=GOOD)
+    def toggle_browser(self):
+        if self.closing or self.applying:return
+        if BROWSER_TILE in self.grid_view.slots:self.close_browser();return
+        try:self.browser_dock.start()
+        except Exception as exc:
+            self.feedback.configure(text=str(exc),fg=WARN);return
+        self.grid_view.open_browser(self.unavailable_cameras())
+        self.single=False;self.browser_full=False;self.browser_focus=True
+        self.keep_selection_visible()
+        self.browser_placeholder.configure(text="Opening Chrome…")
+        self.render();self.sync_audio()
+    def close_browser(self,message=None):
+        if self.browser_dock.proc is not None:
+            try:self.browser_dock.close()
+            except Exception:
+                self.browser_dock.proc=None;self.browser_dock.hwnd=None
+        if self.grid_view and BROWSER_TILE in self.grid_view.slots:self.grid_view.close_browser()
+        self.browser_full=False;self.browser_focus=False
+        if not self.closing:
+            self.keep_selection_visible();self.render();self.sync_audio()
+            if message:self.feedback.configure(text=message,fg=WARN)
+    def toggle_browser_full(self):
+        if self.closing or self.applying or BROWSER_TILE not in self.grid_view.slots:return
+        self.browser_full=not self.browser_full;self.single=False;self.browser_focus=True
+        self.render();self.sync_audio()
+    def fullscreen_key(self):
+        if self.browser_full or (self.browser_focus and BROWSER_TILE in self.grid_view.slots):
+            self.toggle_browser_full()
+        else:self.toggle_single()
+    def sync_browser(self):
+        if self.browser_dock.proc is None:return
+        show=(not self.hidden and not self.applying and not self.closing and not self.dialog
+              and self.root.state()!="iconic" and (self.browser_full or not self.single))
+        try:status=self.browser_dock.sync(self.root,self.browser_host,show)
+        except Exception as exc:
+            self.close_browser(f"Chrome docking unavailable: {exc}");return
+        if status=="closed":self.close_browser();return
+        if status=="opening":self.browser_placeholder.configure(text="Opening Chrome…")
+        elif status=="small":self.browser_placeholder.configure(text="Tile too small for Chrome. Use Full screen or fewer views.")
+        elif status=="visible":self.browser_placeholder.configure(text="")
+        elif status!="hidden":self.close_browser(status)
     def render(self):
+        self.browser_dock.hide()
         for r in self.runners:r.box.grid_forget()
-        for n in range(32):
+        self.browser_box.grid_forget()
+        for t in self.empty_tiles:t.destroy()
+        self.empty_tiles=[]
+        for n in range(MAX_VIEW_TILES):
             self.area.grid_rowconfigure(n,weight=0,uniform="")
             self.area.grid_columnconfigure(n,weight=0,uniform="")
-        n=len(self.runners)
-        if not n:return
-        if self.single:
+        opened=BROWSER_TILE in self.grid_view.slots
+        self.view_chooser.configure(values=[str(i) for i in range(1,min(MAX_VIEW_TILES,max(9,len(self.runners)+1,len(self.grid_view.slots)))+1)])
+        self.view_var.set(str(len(self.grid_view.slots)))
+        self.chrome_btn.configure(text="Close Chrome" if opened else "Open Chrome",bg=ACCENT if opened else "#303a46")
+        self.browser_full_btn.configure(text="Back to grid  [F]" if self.browser_full else "Full screen  [F]")
+        self.browser_box.configure(highlightbackground=GOOD if self.browser_focus else BORDER)
+        if self.browser_full:
+            self.side.pack_forget()
+        elif not self.side.winfo_manager():
+            self.side.pack(side="right",fill="y",padx=(4,0),before=self.area)
+        if self.browser_full or (self.single and self.runners):
             self.area.grid_rowconfigure(0,weight=1);self.area.grid_columnconfigure(0,weight=1)
-            self.runners[self.selected].box.grid(row=0,column=0,sticky="nsew",padx=3,pady=3)
+            widget=self.browser_box if self.browser_full else self.runners[self.selected].box
+            widget.grid(row=0,column=0,sticky="nsew",padx=3,pady=3)
         else:
-            cols,rows=layout(n)
-            for j in range(cols):self.area.grid_columnconfigure(j,weight=1,uniform="cols")
-            for j in range(rows):self.area.grid_rowconfigure(j,weight=1,uniform="rows")
-            for i,r in enumerate(self.runners):r.box.grid(row=i//cols,column=i%cols,sticky="nsew",padx=3,pady=3)
+            col_weights,row_weights,cells=grid_cells(self.grid_view.slots)
+            for j,w in enumerate(col_weights):self.area.grid_columnconfigure(j,weight=w,uniform="cols")
+            for j,w in enumerate(row_weights):self.area.grid_rowconfigure(j,weight=w,uniform="rows")
+            for i,r,c,rs,cs in cells:
+                value=self.grid_view.slots[i]
+                if value==BROWSER_TILE:widget=self.browser_box
+                elif value is None:
+                    widget=tk.Frame(self.area,bg=TILE,highlightbackground=BORDER,highlightthickness=1)
+                    self.empty_tiles.append(widget)
+                    tk.Label(widget,text="Unused view",bg=TILE,fg=MUTED).place(relx=.5,rely=.5,anchor="center")
+                else:widget=self.runners[value].box
+                widget.grid(row=r,column=c,rowspan=rs,columnspan=cs,sticky="nsew",padx=3,pady=3)
         self.update_selection()
+        self.root.after_idle(self.sync_browser)
     def update_selection(self):
         if not self.runners:return
         for i,r in enumerate(self.runners):
@@ -870,9 +1208,10 @@ class App:
             r.name.configure(fg=GOOD if selected else FG)
         for i,b in enumerate(self.num):b.configure(bg=ACCENT if i==self.selected else "#303a46")
         if self.more is not None:self.more.current(self.selected)
-        self.grid_btn.configure(text="Back to grid  [F11]" if self.single else "Single camera  [F11]",
+        self.grid_btn.configure(text="Back to grid  [F]" if self.single else "Single camera  [F]",
                                 bg=ACCENT if self.single else "#303a46")
         self.selected_label.configure(text=f"Selected: {self.selected+1} · {self.runners[self.selected].cam['name']}")
+        self.browser_box.configure(highlightbackground=GOOD if self.browser_focus else BORDER)
         self.update_lens_buttons()
     def update_lens_buttons(self):
         if not self.runners:return
@@ -904,10 +1243,13 @@ class App:
             self.feedback.configure(text="Camera is already connected or connecting",fg=MUTED)
     def select(self,i):
         if self.closing or self.applying or not 0<=i<len(self.runners):return
-        changed=i!=self.selected;self.selected=i
+        changed=i!=self.selected;self.selected=i;self.browser_focus=False
         if changed:
             self.control_seq+=1;self.feedback.configure(text=f"Camera {i+1} selected",fg=GOOD)
-        if self.single and changed:self.render()
+        was_browser_full=self.browser_full
+        self.browser_full=False
+        swapped=self.grid_view.select(i,self.unavailable_cameras())
+        if (self.single and changed) or swapped or was_browser_full:self.render()
         else:self.update_selection()
         self.sync_audio()
     def show_single(self,i):
@@ -915,13 +1257,14 @@ class App:
         if not self.single:self.toggle_single()
     def toggle_single(self):
         if not self.runners or self.closing or self.applying:return
-        self.single=not self.single;self.render()
+        self.browser_focus=False;self.browser_full=False
+        self.single=not self.single;self.render();self.sync_audio()
     def sync_audio(self):
         # Silence the other players before unmuting a newly selected camera.
         for i,r in enumerate(self.runners):
             if i!=self.selected:r.set_audio(False,self.volume)
         if self.runners and 0<=self.selected<len(self.runners):
-            self.runners[self.selected].set_audio(self.audio and not self.hidden,self.volume)
+            self.runners[self.selected].set_audio(self.audio and not self.hidden and not getattr(self,"browser_full",False),self.volume)
         self.audio_btn.configure(text="Audio: on" if self.audio else "Audio: muted",bg=ACCENT if self.audio else "#303a46")
     def change_volume(self,value):
         if self.closing:return
@@ -937,6 +1280,7 @@ class App:
         if not self.runners or self.applying or self.closing:return
         if self.dialog and self.dialog.winfo_exists():self.dialog.lift();return
         runner=self.runners[self.selected]
+        self.browser_dock.hide()
         w=tk.Toplevel(self.root);self.dialog=w
         w.title("Camera diagnostics");w.geometry("840x480");w.configure(bg=PANEL);w.transient(self.root);w.grab_set()
         tk.Label(w,text=f"Camera {runner.index+1} | Decoder diagnostics",bg=PANEL,fg=FG,
@@ -978,6 +1322,8 @@ class App:
         now=time.monotonic()
         if not self.applying:
             for r in self.runners:r.tick(now)
+            if self.grid_view.absorb_unused(self.unavailable_cameras()):
+                self.keep_selection_visible();self.render()
         self.sync_audio()
         self.update_lens_buttons()
         count=sum(r.state=="Live" for r in self.runners)
@@ -995,12 +1341,13 @@ class App:
             except queue.Empty:break
             if kind=="hotkey":
                 self.hotkey_ok=val
-                if not val:self.hotkey_label.configure(text="F9 unavailable globally; use taskbar\nF11  Single / grid    |    1–9  Select\nAlt + F4  Exit app")
+                if not val:self.hotkey_label.configure(text="F9 unavailable globally; use taskbar\nF  Full screen / grid    |    1–9  Select\nAlt + F4  Exit app")
             elif kind=="toggle":self.toggle()
             elif kind=="control":
                 gen,i,seq,result,ok=val
                 if gen==self.generation and i==self.selected and seq==self.control_seq:
                     self.feedback.configure(text=result,fg=GOOD if ok else WARN)
+        self.sync_browser()
         self.root.after(100,self.poll)
     def window_mapped(self,event):
         # Windows taskbar clicks also restore the wall. Ignore mapping events
@@ -1037,6 +1384,7 @@ class App:
             self.restore_wall()
         else:
             self.hidden=True;self.window_generation+=1;self.minimizing=True
+            if getattr(self,"browser_dock",None):self.browser_dock.hide()
             self.sync_audio()
             try:
                 self.root.attributes("-topmost",False)
@@ -1048,6 +1396,7 @@ class App:
     def settings(self):
         if self.closing or self.applying:return
         if self.dialog and self.dialog.winfo_exists():self.dialog.lift();return
+        self.browser_dock.hide()
         self.dialog=tk.Toplevel(self.root);w=self.dialog
         w.title("Camera settings");w.configure(bg=PANEL);w.geometry(f"810x{min(650,max(540,self.root.winfo_screenheight()-70))}");w.transient(self.root);w.grab_set()
         w.minsize(710,540)
@@ -1160,7 +1509,7 @@ class App:
                 newcams=validate_cameras(work,pool)
                 vdir=vlc.get().strip()
                 if vdir and not (Path(vdir)/"libvlc.dll").is_file():raise ValueError("Select VLC's actual install folder.")
-                data=dict(decoder=str(exe.resolve()),vlc=vdir,startup=start.get(),lan_ips=pool,cameras=newcams)
+                data=dict(decoder=str(exe.resolve()),vlc=vdir,startup=start.get(),lan_ips=pool,view_count=self.data.get("view_count",4),cameras=newcams)
                 save_config(data)
                 set_startup(start.get())
             except Exception as e:
@@ -1171,6 +1520,7 @@ class App:
     def quit(self):
         if self.closing:return
         self.closing=True;self.hotkey.close()
+        self.close_browser()
         if self.dialog and self.dialog.winfo_exists():self.dialog.destroy()
         self.root.withdraw()
         for r in self.runners:r.close_controls();r.stop()
