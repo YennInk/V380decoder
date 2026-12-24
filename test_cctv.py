@@ -43,6 +43,7 @@ class Tests(unittest.TestCase):
             return data[::-1]
         with tempfile.TemporaryDirectory() as d, patch.object(cctv,"CONFIG",Path(d)/"settings.json"), patch.object(cctv,"BASE",Path(d)), patch.object(cctv,"crypt",side_effect=mockcrypt):
             data=cctv.fresh();data["cameras"][0]=self.cam
+            data["lan_ips"]=[self.cam["ip"]]
             cctv.save_config(data)
             raw=cctv.CONFIG.read_text()
             self.assertNotIn(self.cam["password"],raw)
@@ -240,8 +241,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(cctv.validate_cameras([lan,cloud,second_cloud]),[lan,cloud,second_cloud])
         with self.assertRaisesRegex(ValueError,"Device ID"):
             cctv.validate_cameras([lan,dict(cloud,id=lan["id"])])
-        with self.assertRaisesRegex(ValueError,"local IP"):
-            cctv.validate_cameras([lan,dict(cloud,source="lan")])
+        # Old preferences may collide; the pool claims addresses dynamically.
+        self.assertEqual(len(cctv.validate_cameras([lan,dict(cloud,source="lan")])),2)
         self.assertNotIn("--ip",cctv.command("decoder",cloud,1,2))
     def test_cloud_config_roundtrip_and_legacy_defaults(self):
         def mockcrypt(data,decrypt=False):return data[::-1]
@@ -250,6 +251,7 @@ class Tests(unittest.TestCase):
             data["cameras"][0]=dict(self.cam,source="cloud",ip="",lens_layout="dual_stacked")
             data["cameras"][1]=dict(self.cam,id="87654321")
             del data["cameras"][1]["lens_layout"]
+            del data["lan_ips"]  # upgrade from v1.4 and older
             cctv.save_config(data)
             raw=cctv.CONFIG.read_text()
             self.assertNotIn(self.cam["password"],raw)
@@ -257,6 +259,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(loaded["cameras"][0],data["cameras"][0])
             self.assertEqual(loaded["cameras"][1],dict(data["cameras"][1],source="lan",lens_layout="single"))
             self.assertEqual(loaded["cameras"][2]["source"],"lan")
+            self.assertEqual(loaded["lan_ips"],[self.cam["ip"]])
     def test_cloud_connection_waits_longer(self):
         r=cctv.CameraRunner.__new__(cctv.CameraRunner)
         r.cam=dict(self.cam,source="cloud");r.decoder_started=100;r.stream_ready_at=0
@@ -330,4 +333,84 @@ class Tests(unittest.TestCase):
         app.root.attributes.reset_mock()
         restore()  # A pending callback must not restore a newly minimized wall.
         app.root.attributes.assert_not_called()
+    def test_pool_validation_and_migration(self):
+        a,b="192.0.2.11","192.0.2.12"
+        self.assertEqual(cctv.parse_lan_ips(f"{a}, {b}\n{a}"),[a,b])
+        for bad in ("192.0.2.0/24","192.0.2.11-12","not-an-ip","127.0.0.1","224.0.0.1"):
+            with self.assertRaises(ValueError):cctv.parse_lan_ips(bad)
+        cam=dict(self.cam,ip="")
+        self.assertTrue(cctv.configured(cam,[a,b]))
+        self.assertEqual(cctv.validate_cameras([cam],[a,b])[0]["ip"],"")
+        with self.assertRaisesRegex(ValueError,"shared LAN IP pool"):
+            cctv.validate_cameras([cam],[])
+        self.assertEqual(cctv.validate_cameras([self.cam],[a,b])[0]["ip"],"")
+        self.assertTrue(cctv.configured(dict(cam,source="cloud"),[]))
+        self.assertEqual(cctv.legacy_lan_ips([self.cam,dict(self.cam,ip=b,source="cloud")]),[self.cam["ip"]])
+        self.assertNotIn(b,cctv.sanitize_decoder_line("Connecting "+b,self.cam,[a,b]))
+    def pool_runner(self,pool,cam,index):
+        r=cctv.CameraRunner.__new__(cctv.CameraRunner)
+        r.pool=pool;r.cam=cam;r.index=index;r.enabled=True;r.owner=Mock()
+        r.owner.ready=True;r.owner.data={"decoder":"decoder.exe"};r.owner.lan_pool=pool
+        r.proc=r.p=r.media=None;r.active_ip="";r.last_good_ip=cam.get("ip","")
+        r.tried_ips=set();r.ip_confirmed=False;r.auth_ok=False;r.auth_error=""
+        r.round_reason="";r.offline_reason="";r.failures=0;r.next_attempt=0
+        r.stopping=Mock(return_value=False);r.log=Mock();r.status=Mock()
+        r.show_retry_countdown=Mock()
+        def stop():r.proc=r.p=r.media=None
+        r.stop=Mock(side_effect=stop)
+        return r
+    def test_swapped_lan_ips_reconnect_without_changing_camera_ids(self):
+        a,b="192.0.2.11","192.0.2.12"
+        pool=cctv.LanPool([a,b])
+        r1=self.pool_runner(pool,dict(self.cam,ip=a),0)
+        r2=self.pool_runner(pool,dict(self.cam,ip=b,id="87654321"),1)
+        def popen(*args,**kwargs):
+            proc=Mock();proc.poll.return_value=None;proc.returncode=0;return proc
+        with patch.object(cctv.subprocess,"Popen",side_effect=popen) as start, patch.object(cctv.subprocess,"CREATE_NO_WINDOW",0,create=True), patch.object(cctv.threading,"Thread"),patch.object(cctv.time,"monotonic",return_value=101):
+            r1.tick(100);r2.tick(100)
+            self.assertEqual([r1.active_ip,r2.active_ip],[a,b])
+            for r in (r1,r2):
+                r.proc.poll.return_value=0;r.auth_error="Check device login";r.tick(101)
+                self.assertEqual(r.failures,0)  # individual IP failures aren't counted
+                r.status.assert_called_with("Trying next LAN IP")
+            r1.tick(102)  # b still has r2's lease until its teardown is done
+            self.assertEqual(start.call_count,2)
+            r2.tick(102);r1.tick(103)
+            self.assertEqual([r1.active_ip,r2.active_ip],[b,a])
+            cmds=[call.args[0] for call in start.call_args_list]
+            self.assertEqual([(cmd[cmd.index("--id")+1],cmd[cmd.index("--ip")+1]) for cmd in cmds],
+                             [(r1.cam["id"],a),(r2.cam["id"],b),(r2.cam["id"],a),(r1.cam["id"],b)])
+            r1.auth_ok=r2.auth_ok=True
+            r1.tick(104);r2.tick(104)
+            self.assertTrue(r1.ip_confirmed);self.assertTrue(r2.ip_confirmed)
+            self.assertEqual([r1.last_good_ip,r2.last_good_ip],[b,a])
+            other=self.pool_runner(pool,dict(self.cam,ip=a,id="99999999"),2)
+            self.assertEqual(pool.claim(other),("",False))  # skip live matches
+            self.assertEqual(r1.cam["ip"],a)  # saved settings not accidentally modified
+    def test_pool_checks_all_candidates_then_backs_off(self):
+        a,b,c="192.0.2.11","192.0.2.12","192.0.2.13"
+        pool=cctv.LanPool([a,b,c]);r=self.pool_runner(pool,dict(self.cam,ip=a),0)
+        with patch.object(cctv.time,"monotonic",return_value=100):
+            for n,delay in enumerate((2,5,900,900),1):
+                for ip in (a,b,c):
+                    r.active_ip,waiting=pool.claim(r)
+                    self.assertEqual(r.active_ip,ip);self.assertFalse(waiting)
+                    r.tried_ips.add(ip)
+                    r.retry("Check device login")
+                    pool.release(r)
+                    if ip!=c:self.assertEqual(r.failures,min(n-1,3))
+                self.assertEqual(r.failures,min(n,3))
+                self.assertEqual(r.next_attempt,100+delay)
+                self.assertEqual(r.tried_ips,set())
+                r.status.assert_called_with("Offline (LAN pool)")
+        self.assertTrue(r.request_retry(101))
+        self.assertEqual(r.failures,0);self.assertEqual(r.next_attempt,101)
+    def test_hung_lan_probe_rotates(self):
+        pool=cctv.LanPool(["192.0.2.11","192.0.2.12"])
+        r=self.pool_runner(pool,dict(self.cam,ip="192.0.2.11"),0)
+        r.active_ip,_=pool.claim(r);r.tried_ips.add(r.active_ip)
+        r.proc=Mock();r.proc.poll.return_value=None;r.stream_ready_at=0;r.decoder_started=0
+        with patch.object(cctv.time,"monotonic",return_value=31):r.tick(31)
+        r.stop.assert_called_once();self.assertEqual(r.failures,0)
+        r.status.assert_called_with("Trying next LAN IP")
 if __name__=="__main__":unittest.main()
