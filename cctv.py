@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP = "V380 CCTV Wall"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 BASE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "V380CCTV"
 CONFIG = BASE / "settings.json"
 BG, PANEL, TILE, BORDER = "#101419", "#1a2028", "#090d11", "#323d49"
@@ -16,6 +16,7 @@ FG, MUTED, ACCENT, GOOD, WARN = "#e9eef4", "#a2afbf", "#308779", "#61c9a7", "#e5
 HOTKEY = "F9"
 OFFLINE_RETRY_SECONDS = 15*60
 QUICK_FAILURE_LIMIT = 3
+MAX_LAN_IPS = 64
 SIREN_SECONDS = 5
 SIREN_ON = f"siren/on?seconds={SIREN_SECONDS}"
 SIREN_OFF = "siren/off"
@@ -47,15 +48,33 @@ def crop_geometry(view,width,height):
 def blank(i):
     return dict(name=f"Camera {i}", id="", source="lan", lens_layout="single", ip="", username="admin", password="")
 
-def fresh():
-    return dict(decoder="", vlc="", startup=True, cameras=[blank(i) for i in range(1, 5)])
+def parse_lan_ips(value):
+    """Accept only explicit IPv4 addresses, not scans, ranges or hostnames."""
+    parts=re.split(r"[\s,;]+",value.strip()) if isinstance(value,str) else value
+    result=[]
+    for item in parts:
+        if not item:continue
+        try:ip=ipaddress.IPv4Address(str(item).strip())
+        except ValueError:raise ValueError("LAN IP pool: enter full IPv4 addresses separated by commas or spaces.") from None
+        if ip.is_multicast or ip.is_unspecified or ip.is_loopback or int(ip)==0xffffffff:
+            raise ValueError("LAN IP pool: enter camera unicast addresses.")
+        addr=str(ip)
+        if addr not in result:result.append(addr)
+    if len(result)>MAX_LAN_IPS:raise ValueError(f"LAN IP pool: maximum {MAX_LAN_IPS} addresses.")
+    return result
 
-def configured(cam):
+def legacy_lan_ips(cameras):
+    return parse_lan_ips([c.get("ip","") for c in cameras if connection_source(c)=="lan"])
+
+def fresh():
+    return dict(decoder="", vlc="", startup=True, lan_ips=[], cameras=[blank(i) for i in range(1, 5)])
+
+def configured(cam,lan_ips=None):
     source=connection_source(cam)
     return bool(cam.get("id") and cam.get("username") and
-                (source=="cloud" or (source=="lan" and cam.get("ip"))))
+                (source=="cloud" or (source=="lan" and (cam.get("ip") if lan_ips is None else lan_ips))))
 
-def validate(cam):
+def validate(cam,lan_ips=None):
     original=cam
     source=connection_source(cam)
     cam = {k:str(cam.get(k,"")).strip() if k != "password" else str(cam.get(k,""))
@@ -64,27 +83,54 @@ def validate(cam):
     cam["lens_layout"]=lens_layout(original)
     if cam["lens_layout"] not in ("single","dual_stacked"):raise ValueError("Choose a valid lens layout.")
     if not cam["name"]: raise ValueError("A camera name is required.")
-    if source not in ("lan","cloud"): raise ValueError(f"{cam['name']}: choose LAN or Cloud.")
-    # A remembered LAN IP is ignored in cloud mode, including on an unused slot.
-    if not cam["id"] and not cam["password"] and (source=="cloud" or not cam["ip"]): return cam
+    if source not in ("lan","cloud"):raise ValueError(f"{cam['name']}: choose LAN or Cloud.")
+    if not cam["id"] and not cam["password"] and (lan_ips is not None or source=="cloud" or not cam["ip"]):return cam
     if not re.fullmatch(r"[0-9]+",cam["id"]) or not 0<int(cam["id"])<=2147483647:
         raise ValueError(f"{cam['name']}: enter its valid numeric Device ID.")
     if source=="lan":
-        try: ipaddress.IPv4Address(cam["ip"])
-        except ValueError: raise ValueError(f"{cam['name']}: enter its local IPv4 address.") from None
+        if lan_ips is None:
+            try:ipaddress.IPv4Address(cam["ip"])
+            except ValueError:raise ValueError(f"{cam['name']}: enter its local IPv4 address.") from None
+        elif not lan_ips:raise ValueError(f"{cam['name']}: add camera addresses to the shared LAN IP pool.")
+        elif cam["ip"] not in lan_ips:cam["ip"]=""  # old address is only a preference
     if not cam["username"]: raise ValueError(f"{cam['name']}: enter the device username.")
     if not cam["password"]: raise ValueError(f"{cam['name']}: enter the device password.")
     return cam
 
-def validate_cameras(cameras):
-    cams=[validate(c) for c in cameras]
-    ids=[int(c["id"]) for c in cams if configured(c)]
+def validate_cameras(cameras,lan_ips=None):
+    pool=legacy_lan_ips(cameras) if lan_ips is None else parse_lan_ips(lan_ips)
+    cams=[validate(c,pool) for c in cameras]
+    ids=[int(c["id"]) for c in cams if configured(c,pool)]
     if len(ids)!=len(set(ids)):
         raise ValueError("Each configured camera must have a different Device ID.")
-    ips=[c["ip"] for c in cams if configured(c) and connection_source(c)=="lan"]
-    if len(ips)!=len(set(ips)):
-        raise ValueError("Each LAN camera must have a different local IP address.")
     return cams
+
+class LanPool:
+    """Main-thread-only claims prevent simultaneous probes of the same camera.
+    Authentication/live status reserves an IP for its matching device.
+    """
+    def __init__(self,addresses):
+        self.addresses=parse_lan_ips(addresses)
+        self.holders={}
+    def remaining(self,runner):
+        # An authenticated camera is known to belong to another unique ID.
+        # Unconfirmed claims are temporary: wait for that attempt to finish.
+        return [ip for ip in self.addresses if ip not in runner.tried_ips and
+                (ip not in self.holders or self.holders[ip] is runner or
+                 not self.holders[ip].ip_confirmed)]
+    def claim(self,runner):
+        candidates=self.remaining(runner)
+        preferred=runner.last_good_ip
+        if preferred in candidates:
+            candidates.remove(preferred);candidates.insert(0,preferred)
+        for ip in candidates:
+            if ip not in self.holders:
+                self.holders[ip]=runner
+                return ip,False
+        return "",bool(candidates)
+    def release(self,runner):
+        for ip,holder in list(self.holders.items()):
+            if holder is runner:del self.holders[ip]
 
 def command(exe, cam, rtsp, http):
     source=connection_source(cam)
@@ -136,6 +182,7 @@ def load_config():
         cam.setdefault("lens_layout","single")
         blob=cam.pop("password_dpapi","")
         cam["password"]=crypt(base64.b64decode(blob),True).decode("utf-8") if blob else ""
+    data["lan_ips"]=parse_lan_ips(data["lan_ips"]) if "lan_ips" in data else legacy_lan_ips(data["cameras"])
     return data
 
 def save_config(data):
@@ -293,7 +340,7 @@ def api_post(port, cam, action):
         if not 200 <= response.status < 300:raise RuntimeError(f"HTTP {response.status}")
         return True
 
-def sanitize_decoder_line(line, cam):
+def sanitize_decoder_line(line, cam, extra_ips=()):
     """Keep useful decoder errors without exposing credentials or connection URLs."""
     line = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", str(line)).strip()
     if not line: return ""
@@ -301,7 +348,7 @@ def sanitize_decoder_line(line, cam):
     # Suppress the entire line rather than trying to parse those URLs.
     if "://" in line or re.search(r"\bauthorization\s*:", line, re.I):
         return "[Connection information omitted]"
-    values = set()
+    values = set(extra_ips)
     for key in ("password", "username", "id", "ip"):
         value = str(cam.get(key, ""))
         if value:
@@ -321,6 +368,9 @@ class CameraRunner:
         self.cleanup=None; self.player_cleanup=None; self.vlc=owner.vlc
         self.decoder_started=0;self.stream_ready_at=0;self.next_playback=0;self.playback_failures=0
         self.offline_reason="";self.auth_error="";self.lens_view="both";self.applied_lens=None;self.raw_size=None
+        self.pool=owner.lan_pool if connection_source(cam)=="lan" else None
+        self.active_ip="";self.last_good_ip=cam.get("ip","");self.tried_ips=set()
+        self.ip_confirmed=False;self.auth_ok=False;self.round_reason=""
         self.last_decoded=None; self.last_frame=0; self.live_since=None; self.state="Not configured"
         self.logs=deque(maxlen=100);self.log_lock=threading.Lock()
         self.control_queue=queue.Queue(maxsize=3);self.control_worker=None;self.control_closed=False
@@ -337,9 +387,10 @@ class CameraRunner:
         for widget in (self.name,self.bar,self.label,self.placeholder):
             widget.bind("<Button-1>",lambda e:owner.select(i))
             widget.bind("<Double-Button-1>",lambda e:owner.show_single(i))
-        self.enabled=configured(cam)
+        self.enabled=configured(cam,owner.lan_pool.addresses)
     def log(self, text):
-        clean=sanitize_decoder_line(text,self.cam)
+        pool=getattr(self,"pool",None)
+        clean=sanitize_decoder_line(text,self.cam,pool.addresses if pool is not None else ())
         if clean:
             with self.log_lock:self.logs.append(time.strftime("%H:%M:%S")+"  "+clean)
     def read_output(self,proc):
@@ -349,6 +400,7 @@ class CameraRunner:
                 # the first video data. Do not confuse a listening port with a live stream.
                 if proc is self.proc:
                     if "[RECV]" in line and "mode=" in line:self.stream_ready_at=time.monotonic()
+                    if "[AUTH]" in line and "success" in line.lower():self.auth_ok=True
                     if "[AUTH]" in line and any(msg in line.lower() for msg in ("invalid username","invalid password","invalid device id")):
                         self.auth_error="Check device login"
                     elif "[AUTH]" in line and "login failed result" in line:
@@ -413,11 +465,27 @@ class CameraRunner:
         self.status(f"Video retry {delay}s (decoder kept)")
     def retry(self, reason):
         self.log(reason)
-        self.stop();self.failures=min(self.failures+1,QUICK_FAILURE_LIMIT);self.live_since=None
+        self.stop();self.live_since=None
         self.stream_ready_at=0;self.playback_failures=0
+        pool=getattr(self,"pool",None)
+        if pool is not None:
+            self.ip_confirmed=False
+            if self.active_ip:self.tried_ips.add(self.active_ip)
+            self.round_reason=reason
+            if pool.remaining(self):
+                self.offline_reason="";self.next_attempt=time.monotonic()+1
+                self.status("Trying next LAN IP")
+                return
+        self.finish_round(reason)
+    def finish_round(self,reason):
+        self.failures=min(self.failures+1,QUICK_FAILURE_LIMIT)
+        if getattr(self,"pool",None) is not None:
+            self.log("LAN IP pool checked; no matching camera stream.")
+            self.tried_ips.clear();self.round_reason=""
         delay=retry_delay(self.failures)
         self.next_attempt=time.monotonic()+delay
-        self.offline_reason={"Check device login":"Check device login", "Cloud login unavailable":"Offline (cloud login)", "Camera login unavailable":"Offline (login)"}.get(reason,"Offline")
+        self.offline_reason=("Offline (LAN pool)" if getattr(self,"pool",None) is not None else
+            {"Check device login":"Check device login", "Cloud login unavailable":"Offline (cloud login)", "Camera login unavailable":"Offline (login)"}.get(reason,"Offline"))
         self.status(self.offline_reason)
         self.show_retry_countdown(time.monotonic())
         self.log(f"Next connection attempt in {retry_countdown(delay)}")
@@ -430,6 +498,8 @@ class CameraRunner:
     def request_retry(self,now):
         if not self.enabled or not self.owner.ready or self.proc is not None:return False
         self.failures=0;self.next_attempt=now
+        if getattr(self,"pool",None) is not None:
+            self.tried_ips.clear();self.round_reason=""
         self.offline_reason="";self.status("Connecting soon")
         return True
     def apply_lens_view(self):
@@ -459,14 +529,27 @@ class CameraRunner:
         if not self.enabled or self.stopping():return
         if not self.owner.ready:
             self.status("Setup required"); return
+        pool=getattr(self,"pool",None)
         if not self.proc:
+            if pool is not None:
+                pool.release(self);self.active_ip="";self.ip_confirmed=False
             if now<self.next_attempt:
                 self.show_retry_countdown(now);return
+            dial_cam=self.cam
+            if pool is not None:
+                ip,waiting=pool.claim(self)
+                if not ip:
+                    if waiting:
+                        self.status("Waiting for LAN IP pool");return
+                    self.finish_round(self.round_reason or "No available matching LAN IP");return
+                self.active_ip=ip;self.tried_ips.add(ip)
+                dial_cam=dict(self.cam,ip=ip)
+                self.log(f"Checking LAN IP {pool.addresses.index(ip)+1}/{len(pool.addresses)}")
             try:
-                self.offline_reason="";self.auth_error=""
+                self.offline_reason="";self.auth_error="";self.auth_ok=False
                 self.rtsp,self.http=available_ports(2)
                 self.decoder_started=now;self.stream_ready_at=0;self.next_playback=now;self.playback_failures=0
-                self.proc=subprocess.Popen(command(self.owner.data["decoder"],self.cam,self.rtsp,self.http),
+                self.proc=subprocess.Popen(command(self.owner.data["decoder"],dial_cam,self.rtsp,self.http),
                     cwd=str(Path(self.owner.data["decoder"]).parent),stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",
                     creationflags=subprocess.CREATE_NO_WINDOW)
@@ -480,6 +563,13 @@ class CameraRunner:
             code=self.proc.returncode
             self.log(f"Decoder process ended (exit code {code}).")
             self.retry(self.auth_error or ("Camera unavailable" if code==0 else "Decoder stopped"));return
+        if pool is not None:
+            if self.auth_ok or self.stream_ready_at:
+                if not self.ip_confirmed:
+                    self.ip_confirmed=True;self.last_good_ip=self.active_ip
+                    self.log("LAN IP matched; reserving it for this device.")
+            elif now-self.decoder_started>connection_waits(self.cam)[1]:
+                self.retry(self.auth_error or "LAN connection timed out");return
         if not self.p:
             if now<self.next_playback:return
             if not self.playback_ready(now):
@@ -512,12 +602,15 @@ class CameraRunner:
             if now-self.last_frame>connection_waits(self.cam)[2]:
                 self.retry_player("Stream stalled",now);return
             self.status("Live" if self.last_decoded or not have_stats else "Buffering")
+            if self.state=="Live" and pool is not None and self.last_decoded:
+                self.ip_confirmed=True;self.last_good_ip=self.active_ip
             if self.state=="Live" and lens_layout(self.cam)=="dual_stacked":
                 message=self.apply_lens_view()
                 if message and not message.startswith("Waiting") and self.owner.selected==self.index:
                     self.owner.feedback.configure(text=message,fg=WARN)
             if self.live_since is not None and now-self.live_since>=30 and now-self.last_frame<10:
                 self.failures=0;self.playback_failures=0
+                if pool is not None:self.tried_ips.clear();self.round_reason=""
         elif state in (5,6,7) or now-self.since>connection_waits(self.cam)[2]:
             self.retry_player(f"VLC playback unavailable (state {state})",now)
         else:
@@ -614,7 +707,7 @@ class App:
         self.apply(self.data)
         self.root.after(250,self.poll)
         self.root.after(600,self.tick)
-        if not any(configured(c) for c in self.data["cameras"]) or not self.ready:
+        if not any(configured(c,self.data["lan_ips"]) for c in self.data["cameras"]) or not self.ready:
             self.root.after(500,self.settings)
     def button(self, parent, text, fn, **kw):
         opts=dict(text=text,command=fn,bg="#303a46",fg=FG,activebackground=ACCENT,activeforeground=FG,
@@ -729,7 +822,7 @@ class App:
         self.runners=[]
         if self.vlc:
             self.vlc.shutdown();self.vlc=None
-        self.data=data;self.ready=False;self.selected=0;self.single=False;self.audio=False
+        self.data=data;self.lan_pool=LanPool(data["lan_ips"]);self.ready=False;self.selected=0;self.single=False;self.audio=False
         try:
             if not Path(data["decoder"]).is_file():raise RuntimeError("Select V380Decoder.exe in camera settings.")
             self.vlc=VLC(data.get("vlc",""));self.ready=True
@@ -956,12 +1049,16 @@ class App:
         if self.closing or self.applying:return
         if self.dialog and self.dialog.winfo_exists():self.dialog.lift();return
         self.dialog=tk.Toplevel(self.root);w=self.dialog
-        w.title("Camera settings");w.configure(bg=PANEL);w.geometry(f"810x{min(630,max(540,self.root.winfo_screenheight()-70))}");w.transient(self.root);w.grab_set()
+        w.title("Camera settings");w.configure(bg=PANEL);w.geometry(f"810x{min(650,max(540,self.root.winfo_screenheight()-70))}");w.transient(self.root);w.grab_set()
         w.minsize(710,540)
         def cancel():
             w.destroy();self.dialog=None
         w.protocol("WM_DELETE_WINDOW",cancel)
         work=[dict(c) for c in self.data["cameras"]]
+        for i,r in enumerate(self.runners):
+            if i<len(work) and connection_source(work[i])=="lan" and r.last_good_ip:
+                work[i]["ip"]=r.last_good_ip
+        pool_text=tk.StringVar(value=", ".join(self.data["lan_ips"]))
         decoder=tk.StringVar(value=self.data.get("decoder",""))
         vlc=tk.StringVar(value=self.data.get("vlc",""))
         start=tk.BooleanVar(value=self.data.get("startup",True))
@@ -979,6 +1076,10 @@ class App:
             if p:vlc.set(p)
         pathrow("V380 Decoder",decoder,pick_decoder)
         pathrow("VLC folder (opt.)",vlc,pick_vlc)
+        pool_row=tk.Frame(top,bg=PANEL);pool_row.pack(fill="x",pady=3)
+        tk.Label(pool_row,text="Shared LAN IP pool",width=18,anchor="w",bg=PANEL,fg=FG).pack(side="left")
+        ttk.Entry(pool_row,textvariable=pool_text).pack(side="left",fill="x",expand=True,padx=(5,0))
+        tk.Label(top,text="Full IPv4 addresses separated by commas. All LAN cameras use this list.",bg=PANEL,fg=MUTED,anchor="w").pack(fill="x")
         center=tk.Frame(w,bg=PANEL);center.pack(fill="both",expand=True,padx=15,pady=5)
         left=tk.Frame(center,bg=PANEL);left.pack(side="left",fill="y",padx=(0,15))
         lb=tk.Listbox(left,width=23,bg=BG,fg=FG,selectbackground=ACCENT,font=("Segoe UI",11),exportselection=False,bd=0)
@@ -986,20 +1087,20 @@ class App:
         side_buttons=tk.Frame(left,bg=PANEL);side_buttons.pack(fill="x",pady=5)
         form=tk.Frame(center,bg=PANEL);form.pack(side="left",fill="both",expand=True)
         keys=[("name","Display name"),("source","Connection mode"),("lens_layout","Video layout"),
-              ("id","Device ID"),("ip","Local IP (LAN only)"),("username","Device username"),
+              ("id","Device ID"),("username","Device username"),
               ("password","Device password")]
         vars={k:tk.StringVar() for k,_ in keys}
         entries={}
         form.grid_columnconfigure(1,weight=1)
         for n,(k,label) in enumerate(keys):
-            tk.Label(form,text=label,anchor="w",bg=PANEL,fg=MUTED,font=("Segoe UI",10)).grid(row=n,column=0,sticky="w",padx=(0,8),pady=6)
+            tk.Label(form,text=label,anchor="w",bg=PANEL,fg=MUTED,font=("Segoe UI",10)).grid(row=n,column=0,sticky="w",padx=(0,8),pady=4)
             if k=="source":
                 entry=ttk.Combobox(form,textvariable=vars[k],values=("LAN","Cloud"),state="readonly")
             elif k=="lens_layout":
                 entry=ttk.Combobox(form,textvariable=vars[k],values=("Single / normal","Dual lenses (stacked)"),state="readonly")
             else:
                 entry=ttk.Entry(form,textvariable=vars[k],show="*" if k=="password" else "")
-            entry.grid(row=n,column=1,sticky="ew",pady=6);entries[k]=entry
+            entry.grid(row=n,column=1,sticky="ew",pady=4);entries[k]=entry
         show_password=tk.BooleanVar(value=False)
         def mask_password():
             entries["password"].configure(show="" if show_password.get() else "*")
@@ -1009,15 +1110,14 @@ class App:
         help_label.grid(row=len(keys)+1,column=0,columnspan=2,sticky="ew",pady=6)
         def sync_mode(*_):
             cloud=vars["source"].get()=="Cloud"
-            entries["ip"].configure(state="disabled" if cloud else "normal")
-            help_label.configure(text=("Cloud uses V380's relay; IP is not needed."
-                if cloud else "LAN uses the camera's local IP address.")+
-                "\nUse device credentials, not the V380 account. Dual lenses requires a vertically combined stream. Leave ID/password and LAN IP blank for unused slots.")
+            help_label.configure(text=("Cloud uses V380's relay and ignores the shared IP pool."
+                if cloud else "LAN automatically tries the shared IP pool using this camera's device ID.")+
+                "\nUse device credentials, not the V380 account. Dual lenses requires a vertically combined stream. Leave ID/password blank for unused slots.")
         vars["source"].trace_add("write",sync_mode)
         current=[None]
         def stash():
             if current[0] is not None and current[0]<len(work):
-                work[current[0]]={k:v.get() for k,v in vars.items()}
+                work[current[0]].update({k:v.get() for k,v in vars.items()})
                 work[current[0]]["source"]=work[current[0]]["source"].lower()
                 work[current[0]]["lens_layout"]="dual_stacked" if vars["lens_layout"].get()=="Dual lenses (stacked)" else "single"
         def refresh(i):
@@ -1056,10 +1156,11 @@ class App:
             try:
                 exe=Path(decoder.get()).expanduser()
                 if not exe.is_file():raise ValueError("Select the extracted V380Decoder.exe.")
-                newcams=validate_cameras(work)
+                pool=parse_lan_ips(pool_text.get())
+                newcams=validate_cameras(work,pool)
                 vdir=vlc.get().strip()
                 if vdir and not (Path(vdir)/"libvlc.dll").is_file():raise ValueError("Select VLC's actual install folder.")
-                data=dict(decoder=str(exe.resolve()),vlc=vdir,startup=start.get(),cameras=newcams)
+                data=dict(decoder=str(exe.resolve()),vlc=vdir,startup=start.get(),lan_ips=pool,cameras=newcams)
                 save_config(data)
                 set_startup(start.get())
             except Exception as e:
