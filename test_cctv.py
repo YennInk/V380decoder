@@ -66,6 +66,8 @@ class Tests(unittest.TestCase):
     def test_selection_independent_from_single_view(self):
         app=cctv.App.__new__(cctv.App)
         app.runners=[Mock() for _ in range(4)]
+        for r in app.runners:r.enabled=True;r.state="Live"
+        app.grid_view=cctv.ViewGrid(4,4);app.browser_full=False;app.browser_focus=False
         app.closing=False;app.applying=False;app.selected=0;app.single=False;app.control_seq=0
         app.feedback=Mock();app.update_selection=Mock();app.render=Mock();app.sync_audio=Mock()
         app.select(2)
@@ -314,9 +316,10 @@ class Tests(unittest.TestCase):
         app=cctv.App.__new__(cctv.App)
         app.root=Mock();app.root.state.return_value="normal"
         app.hidden=False;app.closing=False;app.dialog=None;app.window_generation=0;app.minimizing=False
-        app.sync_audio=Mock()
+        app.sync_audio=Mock();app.browser_dock=Mock()
         app.toggle()
         self.assertTrue(app.hidden)
+        app.browser_dock.hide.assert_called_once()
         app.root.iconify.assert_called_once()
         app.root.state.return_value="iconic"
         app.toggle()
@@ -413,4 +416,111 @@ class Tests(unittest.TestCase):
         with patch.object(cctv.time,"monotonic",return_value=31):r.tick(31)
         r.stop.assert_called_once();self.assertEqual(r.failures,0)
         r.status.assert_called_with("Trying next LAN IP")
+    def test_grid_view_count_and_hidden_selection(self):
+        g=cctv.ViewGrid(5,4)
+        self.assertEqual(g.slots,[0,1,2,3])
+        self.assertTrue(g.select(4))
+        self.assertEqual(g.slots,[0,1,2,4])
+        self.assertFalse(g.select(1))
+        g.resize(5)
+        self.assertEqual(g.slots,[0,1,2,3,4])
+    def test_browser_replaces_offline_or_empty_pins_and_restores(self):
+        B=cctv.BROWSER_TILE
+        g=cctv.ViewGrid(5,4);g.open_browser({1})
+        self.assertEqual(g.slots,[0,B,2,3])
+        g.select(4);self.assertEqual(g.slots,[0,B,2,4])
+        g.select(1);self.assertEqual(g.slots,[0,B,2,1])
+        g.close_browser();self.assertEqual(g.slots,[0,3,2,1])
+        g=cctv.ViewGrid(2,4);g.open_browser()
+        self.assertEqual(g.slots,[0,1,B,None])
+        g.close_browser();self.assertEqual(g.slots,[0,1,None,None])
+    def test_browser_expands_full_grid_then_user_can_resize(self):
+        B=cctv.BROWSER_TILE
+        g=cctv.ViewGrid(5,4);g.open_browser()
+        self.assertEqual(g.slots,[0,1,2,3,B])
+        self.assertTrue(g.auto_added)
+        g.select(4)
+        self.assertEqual(g.slots,[0,1,2,4,B])
+        g.close_browser();self.assertEqual(g.slots,[0,1,2,4])
+        g.open_browser();g.resize(4)
+        self.assertEqual(g.slots,[0,1,2,B])
+        g.select(4);self.assertEqual(g.slots,[0,1,4,B])
+        g.resize(1);self.assertEqual(g.slots,[B])
+        g.select(4);self.assertEqual(g.slots,[B,4])
+    def test_browser_dominant_layout_no_overlap(self):
+        B=cctv.BROWSER_TILE
+        for count in range(1,34):
+            slots=list(range(count-1))+[B]
+            cols,rows,cells=cctv.grid_cells(slots)
+            used=set()
+            self.assertEqual(len(cells),count)
+            for i,r,c,rs,cs in cells:
+                self.assertLessEqual(r+rs,len(rows));self.assertLessEqual(c+cs,len(cols))
+                for y in range(r,r+rs):
+                    for x in range(c,c+cs):
+                        self.assertNotIn((y,x),used);used.add((y,x))
+            if count>=5:self.assertEqual(cols[0]*2,sum(cols))
+    def test_chrome_command_isolated_normal_browser(self):
+        args=cctv.chrome_command("C:/Program Files/Google/Chrome/chrome.exe",Path("example/profile"))
+        self.assertIn("--user-data-dir="+str(Path("example/profile")),args)
+        self.assertIn("--new-window",args)
+        self.assertNotIn("--no-sandbox",args)
+        self.assertFalse(any("remote-debugging" in a for a in args))
+        self.assertEqual(args[-1],"chrome://newtab/")
+    def test_browser_fullscreen_key_dispatch(self):
+        app=cctv.App.__new__(cctv.App)
+        app.grid_view=cctv.ViewGrid(4,4);app.browser_full=False;app.browser_focus=False
+        app.toggle_single=Mock();app.toggle_browser_full=Mock()
+        app.fullscreen_key();app.toggle_single.assert_called_once()
+        app.grid_view.open_browser();app.browser_focus=True
+        app.fullscreen_key();app.toggle_browser_full.assert_called_once()
+    def test_camera_key_preserves_browser_slot(self):
+        app=cctv.App.__new__(cctv.App)
+        app.runners=[Mock() for _ in range(5)]
+        for r in app.runners:r.enabled=True;r.state="Live"
+        app.grid_view=cctv.ViewGrid(5,4);app.grid_view.open_browser({3})
+        app.closing=False;app.applying=False;app.selected=0;app.single=False;app.control_seq=0
+        app.browser_full=False;app.browser_focus=True
+        app.feedback=Mock();app.update_selection=Mock();app.render=Mock();app.sync_audio=Mock()
+        app.select(4)
+        self.assertEqual(app.grid_view.slots,[0,1,4,cctv.BROWSER_TILE])
+        self.assertEqual(app.selected,4);self.assertFalse(app.browser_focus)
+        app.render.assert_called_once()
+    def test_auto_added_browser_absorbs_newly_offline_slot(self):
+        B=cctv.BROWSER_TILE
+        g=cctv.ViewGrid(4,4);g.open_browser()
+        self.assertEqual(g.slots,[0,1,2,3,B])
+        self.assertTrue(g.absorb_unused({1}))
+        self.assertEqual(g.slots,[0,B,2,3])
+        g.close_browser();self.assertEqual(g.slots,[0,1,2,3])
+        g.open_browser();g.resize(5)
+        self.assertFalse(g.absorb_unused({1})) # explicit size remains
+    def test_docked_chrome_hide_and_position(self):
+        d=cctv.ChromeDock();d.proc=Mock();d.proc.poll.return_value=None;d.hwnd=123
+        d.owns=Mock(return_value=True);u=Mock();d.u=u
+        u.IsIconic.return_value=False;u.IsZoomed.return_value=False
+        u.IsWindowVisible.return_value=True;u.SetWindowPos.return_value=True
+        root=Mock();host=Mock();host.winfo_ismapped.return_value=True
+        host.winfo_rootx.return_value=20;host.winfo_rooty.return_value=50
+        host.winfo_width.return_value=640;host.winfo_height.return_value=360
+        self.assertEqual(d.sync(root,host,True),"visible")
+        u.SetWindowPos.assert_called_once_with(123,None,20,50,640,360,0x0010|0x0200|0x0004|0x0040|0x4000)
+        self.assertEqual(d.sync(root,host,False),"hidden")
+        u.ShowWindowAsync.assert_called_with(123,0)
+    def test_chrome_close_never_touches_unowned_window(self):
+        d=cctv.ChromeDock();d.proc=Mock();proc=d.proc;proc.poll.return_value=None
+        d.hwnd=123;d.u=Mock();d.windows=Mock(return_value=[123,999])
+        d.owns=Mock(side_effect=lambda hwnd:hwnd==123)
+        d.close()
+        d.u.PostMessageW.assert_called_once_with(123,0x0010,0,0)
+        proc.terminate.assert_not_called()
+        self.assertIsNone(d.proc)
+    def test_view_preference_does_not_touch_camera_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d);config=base/"settings.json";config.write_text("preserve me")
+            with patch.object(cctv,"BASE",base),patch.object(cctv,"VIEW_CONFIG",base/"view.json"),patch.object(cctv,"CONFIG",config):
+                self.assertEqual(cctv.load_view_preference(4),4)
+                cctv.save_view_preference(5)
+                self.assertEqual(cctv.load_view_preference(),5)
+                self.assertEqual(config.read_text(),"preserve me")
 if __name__=="__main__":unittest.main()
