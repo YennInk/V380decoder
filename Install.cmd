@@ -25,6 +25,16 @@ copy /Y "%~dp0Stop.cmd" "%INSTALL%\Stop.cmd" >nul
 if errorlevel 1 goto :copyError
 copy /Y "%~dp0Stop-Wall.ps1" "%INSTALL%\Stop-Wall.ps1" >nul
 if errorlevel 1 goto :copyError
+for %%F in (embedded_browser.py Install-Browser.cmd Install-Browser.ps1) do (
+    copy /Y "%~dp0%%F" "%INSTALL%\%%F" >nul
+    if errorlevel 1 goto :copyError
+)
+call "%INSTALL%\Install-Browser.cmd" /quiet
+if errorlevel 1 (
+    echo Browser installation failed; camera viewing is still available.
+    echo Use Install-Browser.cmd to retry later.
+    pause
+)
 for %%I in ("%PYEXE%") do set "PYW=%%~dpIpythonw.exe"
 if exist "%PYW%" (
     start "" "%PYW%" "%INSTALL%\cctv.py"
@@ -34,7 +44,7 @@ if exist "%PYW%" (
 exit /b 0
 
 :copyError
-echo Could not copy the shutdown utility.
+echo Could not copy the dashboard files.
 pause
 exit /b 1
 
