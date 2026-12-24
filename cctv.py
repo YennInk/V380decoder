@@ -9,7 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 from embedded_browser import EmbeddedBrowser, HOME as BROWSER_HOME
 
 APP = "V380 CCTV Wall"
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 BASE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "V380CCTV"
 CONFIG = BASE / "settings.json"
 VIEW_CONFIG = BASE / "view.json"
@@ -874,11 +874,11 @@ class App:
                                        state="readonly",width=5)
         self.view_chooser.pack(side="right")
         self.view_chooser.bind("<<ComboboxSelected>>",lambda e:self.set_view_count(self.view_var.get()))
-        self.heading(self.side,"SELECT CAMERA  [1–9]")
+        self.heading(self.side,"SELECT VIEW  [1–9]")
         self.number_host=tk.Frame(self.side,bg=PANEL);self.number_host.pack(fill="x",padx=12)
         self.selected_label=tk.Label(self.side,text="",bg=PANEL,fg=FG,font=("Segoe UI",11,"bold"),wraplength=220,anchor="w")
         self.selected_label.pack(fill="x",padx=12,pady=(4,0))
-        self.grid_btn=self.button(self.side,"Single camera  [F]",self.toggle_single,pady=6)
+        self.grid_btn=self.button(self.side,"Full screen  [F]",self.fullscreen_key,pady=6)
         self.grid_btn.pack(fill="x",padx=12,pady=(5,2))
         # Keep selection, feedback and hotkeys outside the scrolling controls.
         # Even on a short monitor every control remains reachable.
@@ -1130,8 +1130,9 @@ class App:
         item=BROWSER_TILE if self.browser_focus else self.selected
         for i,b in enumerate(self.num):b.configure(bg=ACCENT if self.numbered_items()[i]==item else "#303a46")
         if self.more is not None:self.more.current(self.display_num(item)-1)
-        self.grid_btn.configure(text="Back to grid  [F]" if self.single else "Single camera  [F]",
-                                bg=ACCENT if self.single else "#303a46")
+        full=self.single or self.browser_full
+        self.grid_btn.configure(text="Back to grid  [F]" if full else "Full screen  [F]",
+                                bg=ACCENT if full else "#303a46")
         self.selected_label.configure(text=f"Selected: {self.display_num(item)} · "+("Browser" if self.browser_focus else self.runners[self.selected].cam["name"]))
         self.browser_box.configure(highlightbackground=GOOD if self.browser_focus else BORDER)
         self.update_lens_buttons()
