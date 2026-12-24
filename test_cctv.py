@@ -484,37 +484,51 @@ class Tests(unittest.TestCase):
         app.fullscreen_key();app.toggle_single.assert_called_once()
         app.grid_view.open_browser();app.browser_focus=True
         app.fullscreen_key();app.toggle_browser_full.assert_called_once()
-    def test_sidebar_fullscreen_button_follows_selected_tile(self):
+    def test_header_fullscreen_button_remains_available_for_browser(self):
         app=cctv.App.__new__(cctv.App)
         app.root=Mock();app.volume=65
         app.runners=[Mock() for _ in range(4)]
-        for r in app.runners:r.enabled=True;r.state="Live"
+        for i,r in enumerate(app.runners):
+            r.enabled=True;r.state="Live";r.cam={"name":f"Camera {i+1}"}
         app.grid_view=cctv.ViewGrid(4,4);app.grid_view.open_browser()
         app.closing=False;app.applying=False;app.selected=2;app.single=False;app.control_seq=0
         app.browser_focus=False;app.browser_full=False
-        app.update_selection=Mock();app.render=Mock();app.sync_audio=Mock()
+        app.empty_tiles=[];app.browser_dock=Mock();app.num=[];app.more=None
+        app.update_lens_buttons=Mock();app.sync_audio=Mock()
         def fake_button(parent,**options):
-            button=Mock()
+            button=Mock(master=parent)
             button.invoke.side_effect=options["command"]
             return button
-        # Build the actual widgets with mocked Tk: invoke the sidebar button,
-        # rather than only testing the keyboard dispatch method.
+        # Exercise the real build, selection and render callbacks without a display.
         with patch.object(cctv,"tk") as tk,patch.object(cctv,"ttk"):
             tk.Button.side_effect=fake_button
+            tk.Frame.side_effect=lambda parent,**options:Mock(master=parent)
             app.build()
-        app.select_number(3) # browser is 4, previously selected camera is 3
-        self.assertTrue(app.browser_focus)
-        app.grid_btn.invoke()
-        self.assertTrue(app.browser_full);self.assertFalse(app.single)
-        self.assertEqual(app.selected,2)
-        app.browser_full_btn.invoke()
-        self.assertFalse(app.browser_full);self.assertTrue(app.browser_focus)
-        app.select_number(4) # former camera 4 is now number 5
-        app.grid_btn.invoke()
-        self.assertTrue(app.single);self.assertFalse(app.browser_full)
-        self.assertEqual(app.selected,3)
-        app.grid_btn.invoke()
-        self.assertFalse(app.single);self.assertFalse(app.browser_full)
+            header=tk.Frame.call_args_list[0].args[0]
+            # The fullscreen button shares the header with Open browser, not sidebar.
+            self.assertIs(header,app.root)
+            self.assertIs(app.grid_btn.master,app.browser_btn.master)
+            self.assertIs(app.grid_btn.master.master,app.root)
+            self.assertIsNot(app.grid_btn.master,app.side)
+            app.select_number(3) # browser is 4, previously selected camera is 3
+            app.grid_btn.invoke()
+            self.assertTrue(app.browser_full);self.assertFalse(app.single)
+            self.assertEqual(app.selected,2)
+            app.side.pack_forget.assert_called_once()
+            app.grid_btn.configure.assert_called_with(text="Back to grid  [F]",bg=cctv.ACCENT)
+            app.grid_btn.pack_forget.assert_not_called()
+            app.grid_btn.master.pack_forget.assert_not_called()
+            app.side.winfo_manager.return_value=""
+            app.grid_btn.invoke()
+            self.assertFalse(app.browser_full);self.assertTrue(app.browser_focus)
+            app.grid_btn.configure.assert_called_with(text="Full screen  [F]",bg="#303a46")
+            app.side.pack.assert_called_with(side="right",fill="y",padx=(4,0),before=app.area)
+            app.select_number(4) # former camera 4 is now number 5
+            app.grid_btn.invoke()
+            self.assertTrue(app.single);self.assertFalse(app.browser_full)
+            self.assertEqual(app.selected,3)
+            app.grid_btn.invoke()
+            self.assertFalse(app.single);self.assertFalse(app.browser_full)
     def test_camera_key_preserves_browser_slot(self):
         app=cctv.App.__new__(cctv.App)
         app.runners=[Mock() for _ in range(5)]
