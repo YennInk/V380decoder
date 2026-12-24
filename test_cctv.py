@@ -3,6 +3,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch, Mock
 import cctv
+import embedded_browser as eb
 
 class Tests(unittest.TestCase):
     def setUp(self):
@@ -437,10 +438,10 @@ class Tests(unittest.TestCase):
     def test_browser_expands_full_grid_then_user_can_resize(self):
         B=cctv.BROWSER_TILE
         g=cctv.ViewGrid(5,4);g.open_browser()
-        self.assertEqual(g.slots,[0,1,2,3,B])
+        self.assertEqual(g.slots,[0,1,2,B,3])
         self.assertTrue(g.auto_added)
         g.select(4)
-        self.assertEqual(g.slots,[0,1,2,4,B])
+        self.assertEqual(g.slots,[0,1,2,B,4])
         g.close_browser();self.assertEqual(g.slots,[0,1,2,4])
         g.open_browser();g.resize(4)
         self.assertEqual(g.slots,[0,1,2,B])
@@ -460,13 +461,22 @@ class Tests(unittest.TestCase):
                     for x in range(c,c+cs):
                         self.assertNotIn((y,x),used);used.add((y,x))
             if count>=5:self.assertEqual(cols[0]*2,sum(cols))
-    def test_chrome_command_isolated_normal_browser(self):
-        args=cctv.chrome_command("C:/Program Files/Google/Chrome/chrome.exe",Path("example/profile"))
-        self.assertIn("--user-data-dir="+str(Path("example/profile")),args)
-        self.assertIn("--new-window",args)
-        self.assertNotIn("--no-sandbox",args)
-        self.assertFalse(any("remote-debugging" in a for a in args))
-        self.assertEqual(args[-1],"chrome://newtab/")
+    def test_browser_address_and_search(self):
+        self.assertEqual(eb.browser_url(""),eb.HOME)
+        self.assertEqual(eb.browser_url("youtube.com/shorts/test"),"https://youtube.com/shorts/test")
+        self.assertEqual(eb.browser_url("http://192.0.2.10:8000"),"http://192.0.2.10:8000")
+        self.assertEqual(eb.browser_url("search video"),"https://www.google.com/search?q=search+video")
+        for url in ("file:///C:/test","javascript:alert(1)","chrome://settings","data:text/html,test"):
+            with self.assertRaises(ValueError):eb.browser_url(url)
+    def test_browser_number_shifts_camera_and_restores(self):
+        app=cctv.App.__new__(cctv.App);app.grid_view=cctv.ViewGrid(5,4)
+        app.select=Mock();app.focus_browser=Mock()
+        app.grid_view.open_browser()
+        self.assertEqual(app.numbered_items(),[0,1,2,cctv.BROWSER_TILE,3,4])
+        app.select_number(3);app.focus_browser.assert_called_once()
+        app.select_number(4);app.select.assert_called_once_with(3)
+        app.grid_view.close_browser();self.assertEqual(app.numbered_items(),list(range(5)))
+        app.select_number(3);app.select.assert_called_with(3)
     def test_browser_fullscreen_key_dispatch(self):
         app=cctv.App.__new__(cctv.App)
         app.grid_view=cctv.ViewGrid(4,4);app.browser_full=False;app.browser_focus=False
@@ -489,32 +499,37 @@ class Tests(unittest.TestCase):
     def test_auto_added_browser_absorbs_newly_offline_slot(self):
         B=cctv.BROWSER_TILE
         g=cctv.ViewGrid(4,4);g.open_browser()
-        self.assertEqual(g.slots,[0,1,2,3,B])
+        self.assertEqual(g.slots,[0,1,2,B,3])
         self.assertTrue(g.absorb_unused({1}))
         self.assertEqual(g.slots,[0,B,2,3])
         g.close_browser();self.assertEqual(g.slots,[0,1,2,3])
         g.open_browser();g.resize(5)
         self.assertFalse(g.absorb_unused({1})) # explicit size remains
-    def test_docked_chrome_hide_and_position(self):
-        d=cctv.ChromeDock();d.proc=Mock();d.proc.poll.return_value=None;d.hwnd=123
-        d.owns=Mock(return_value=True);u=Mock();d.u=u
-        u.IsIconic.return_value=False;u.IsZoomed.return_value=False
-        u.IsWindowVisible.return_value=True;u.SetWindowPos.return_value=True
+    def test_embedded_browser_native_bounds_and_restore(self):
+        d=eb.EmbeddedBrowser(Path("example"));d.active=True;d.controller=123
         root=Mock();host=Mock();host.winfo_ismapped.return_value=True
         host.winfo_rootx.return_value=20;host.winfo_rooty.return_value=50
         host.winfo_width.return_value=640;host.winfo_height.return_value=360
-        self.assertEqual(d.sync(root,host,True),"visible")
-        u.SetWindowPos.assert_called_once_with(123,None,20,50,640,360,0x0010|0x0200|0x0004|0x0040|0x4000)
-        self.assertEqual(d.sync(root,host,False),"hidden")
-        u.ShowWindowAsync.assert_called_with(123,0)
-    def test_chrome_close_never_touches_unowned_window(self):
-        d=cctv.ChromeDock();d.proc=Mock();proc=d.proc;proc.poll.return_value=None
-        d.hwnd=123;d.u=Mock();d.windows=Mock(return_value=[123,999])
-        d.owns=Mock(side_effect=lambda hwnd:hwnd==123)
-        d.close()
-        d.u.PostMessageW.assert_called_once_with(123,0x0010,0,0)
-        proc.terminate.assert_not_called()
-        self.assertIsNone(d.proc)
+        with patch.object(eb,"call",return_value=0) as native:
+            self.assertEqual(d.sync(root,host,True),"visible")
+            bounds=next(c.args[3] for c in native.call_args_list if c.args[1]==eb.CTRL_BOUNDS)
+            self.assertEqual((bounds.left,bounds.top,bounds.right,bounds.bottom),(0,0,640,360))
+            self.assertEqual(d.sync(root,host,False),"hidden")
+            native.assert_called_with(123,eb.CTRL_VISIBLE,(eb.BOOL,),0)
+            d.invalidate();native.reset_mock()
+            self.assertEqual(d.sync(root,host,True),"visible")
+            native.assert_called_with(123,eb.CTRL_VISIBLE,(eb.BOOL,),1)
+            self.assertTrue(any(c.args[1]==eb.CTRL_NOTIFY_PARENT for c in native.call_args_list))
+    def test_embedded_browser_closes_only_owned_controller(self):
+        d=eb.EmbeddedBrowser(Path("example"));d.active=True
+        d.controller=123;d.webview=456;d.environment=789
+        d.tokens=[(eb.WEB_REMOVE_SOURCE,42)]
+        with patch.object(eb,"call",return_value=0) as native:
+            d.close()
+            native.assert_any_call(456,eb.WEB_REMOVE_SOURCE,(eb.TOKEN,),42)
+            native.assert_any_call(123,eb.CTRL_CLOSE)
+            for pointer in (123,456,789):native.assert_any_call(pointer,2,result=eb.U32)
+        self.assertFalse(d.active);self.assertIsNone(d.controller)
     def test_view_preference_does_not_touch_camera_settings(self):
         with tempfile.TemporaryDirectory() as d:
             base=Path(d);config=base/"settings.json";config.write_text("preserve me")
